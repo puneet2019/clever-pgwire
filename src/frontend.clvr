@@ -1,0 +1,316 @@
+package pgwire
+
+// The messages a client sends (PostgreSQL 17 documentation, 53.7 "Message Formats"), written
+// into the caller's buffer. docs/DESIGN.md "Writing".
+//
+// Each writer takes the position to write at and gives the next one, so calls chain; an error
+// passes through. The size of the whole message is known and checked first: an error writes
+// nothing, so the buffer never holds part of a message.
+//
+// A String ends at its first zero byte, so one inside a name or a query would cut it and make
+// the rest of it something else to the server: it is refused (E_NUL).
+//
+// Over a length that depends on the message (SEND_*) the server closes the connection without
+// an ErrorResponse, so a longer one is refused (E_LONG), before its bytes are looked at.
+
+private inline fun begin(o: &mut Bytes, at: U64, tag: U64, size: U64) {
+  wr8(o, at, tag)
+  wr32(o, at +% 1u64, size -% 1u64)
+}
+
+// Can `size` bytes be written at `at`? 0, or an error: `at` itself when it is one.
+internal fun roomFor(cap: U64, at: U64, size: U64): U64 =
+  if (isErr(at)) {
+    at
+  } else if (at > cap || size > cap -% at) {
+    E_SPACE
+  } else {
+    0u64
+  }
+
+internal fun hasZero(s: &Bytes): Bool = stringEnd(s, 0u64, s.len) < s.len
+
+// s at o[at ..]; the position after it
+private inline fun putBytes(o: &mut Bytes, at: U64, s: &Bytes): U64 =
+  if (copyIn(o, at, s, 0u64, s.len)) { at +% s.len } else { E_SPACE }
+
+// s and its zero byte; the position after them
+private inline fun putString(o: &mut Bytes, at: U64, s: &Bytes): U64 {
+  val p = putBytes(o, at, s)
+  wr8(o, p, 0u64)
+  p +% 1u64
+}
+
+// May a message of `size` bytes, its type byte included, be sent when its length field may say
+// at most `max`?
+internal fun sizeFits(size: U64, max: U64): Bool = size -% 1u64 <= max
+
+// Lengths of buffers are below 2^63, but the sizes here are sums of up to three of them: each
+// is held to SEND_LONG first, over which nothing fits.
+private inline fun longer(s: &Bytes): Bool = s.len > SEND_LONG
+
+// ---- before a session -----------------------------------------------------------------------
+
+// Is the String at `at`, which ends at `z`, one of the names that pgwire_put_startup writes
+// itself: "user" or "database"? The server takes the last of two, so an option of that name
+// would replace the argument.
+internal fun isOwnName(s: &Bytes, at: U64, z: U64): Bool =
+  (z -% at == 4u64 && rd32(s, at) == 0x7573_6572u64)
+  || (z -% at == 8u64 && rd64(s, at) == 0x6461_7461_6261_7365u64)
+
+// The options of a startup message are name and value Strings: whole pairs, no empty name, no
+// `user` and no `database`.
+internal fun optionsOk(s: &Bytes): Bool {
+  var p = 0u64
+  while (p < s.len)
+    decreases (s.len -% p)
+  {
+    val a = stringEnd(s, p, s.len)
+    if (a >= s.len || a <= p || isOwnName(s, p, a)) { return false }
+    val z = stringEnd(s, a +% 1u64, s.len)
+    if (z >= s.len || z <= a) { return false }
+    p = z +% 1u64
+  }
+  true
+}
+
+internal fun writeStartup(o: &mut Bytes, at: U64, user: &Bytes, database: &Bytes,
+  options: &Bytes): U64 {
+  if (isErr(at)) { return at }
+  if (longer(user) || longer(database) || longer(options)) { return E_LONG }
+  val db = if (database.len == 0u64) { 0u64 } else { database.len +% 10u64 }
+  val size = 8u64 +% 5u64 +% user.len +% 1u64 +% db +% options.len +% 1u64
+  if (size > SEND_STARTUP) { return E_LONG }       // no type byte: the length is the size
+  if (user.len == 0u64 || !optionsOk(options)) { return E_ARG }
+  if (hasZero(user) || hasZero(database)) { return E_NUL }
+  val r = roomFor(o.len, at, size)
+  if (r != 0u64) { return r }
+  wr32(o, at, size)
+  wr32(o, at +% 4u64, 196608u64)                   // 3.0
+  wr32(o, at +% 8u64, 0x7573_6572u64)              // user
+  wr8(o, at +% 12u64, 0u64)
+  var p = putString(o, at +% 13u64, user)
+  if (db != 0u64) {
+    wr64(o, p, 0x6461_7461_6261_7365u64)           // database
+    wr8(o, p +% 8u64, 0u64)
+    p = putString(o, p +% 9u64, database)
+  }
+  p = putBytes(o, p, options)
+  wr8(o, p, 0u64)
+  at +% size
+}
+
+internal fun writeSslRequest(o: &mut Bytes, at: U64): U64 {
+  if (isErr(at)) { return at }
+  val r = roomFor(o.len, at, 8u64)
+  if (r != 0u64) { return r }
+  wr32(o, at, 8u64)
+  wr32(o, at +% 4u64, 80877103u64)
+  at +% 8u64
+}
+
+internal fun writeCancel(o: &mut Bytes, at: U64, pid: U64, key: &Bytes): U64 {
+  if (isErr(at)) { return at }
+  if (pid > 0xFFFF_FFFFu64 || key.len != 4u64) { return E_ARG }
+  val r = roomFor(o.len, at, 16u64)
+  if (r != 0u64) { return r }
+  wr32(o, at, 16u64)
+  wr32(o, at +% 4u64, 80877102u64)
+  wr32(o, at +% 8u64, pid)
+  wr32(o, at +% 12u64, rd32(key, 0u64))
+  at +% 16u64
+}
+
+internal fun writeSaslInitial(o: &mut Bytes, at: U64, mech: &Bytes, answer: &Bytes,
+  hasAnswer: U64): U64 {
+  if (isErr(at)) { return at }
+  if (mech.len == 0u64 || hasAnswer > 1u64 || (hasAnswer == 0u64 && answer.len != 0u64)) {
+    return E_ARG
+  }
+  if ((longer(mech) || longer(answer))) { return E_LONG }
+  val size = 5u64 +% mech.len +% 1u64 +% 4u64 +% answer.len
+  if (!sizeFits(size, SEND_SASL)) { return E_LONG }
+  if (hasZero(mech)) { return E_NUL }
+  val r = roomFor(o.len, at, size)
+  if (r != 0u64) { return r }
+  begin(o, at, 112u64, size)
+  val p = putString(o, at +% 5u64, mech)
+  wr32(o, p, if (hasAnswer == 1u64) { answer.len } else { 0xFFFF_FFFFu64 })
+  putBytes(o, p +% 4u64, answer)
+}
+
+// The three other answers to an Authentication request: type p and the data. SASLResponse and
+// GSSResponse are bytes; a PasswordMessage (writePassword) is a String.
+internal fun writeAnswer(o: &mut Bytes, at: U64, answer: &Bytes, max: U64): U64 {
+  if (isErr(at)) { return at }
+  if (longer(answer)) { return E_LONG }
+  val size = 5u64 +% answer.len
+  if (!sizeFits(size, max)) { return E_LONG }
+  val r = roomFor(o.len, at, size)
+  if (r != 0u64) { return r }
+  begin(o, at, 112u64, size)
+  putBytes(o, at +% 5u64, answer)
+}
+
+// A String message of type `tag`: Query or PasswordMessage.
+internal fun writeString(o: &mut Bytes, at: U64, tag: U64, s: &Bytes, max: U64): U64 {
+  if (isErr(at)) { return at }
+  if (longer(s)) { return E_LONG }
+  val size = 5u64 +% s.len +% 1u64
+  if (!sizeFits(size, max)) { return E_LONG }
+  if (hasZero(s)) { return E_NUL }
+  val r = roomFor(o.len, at, size)
+  if (r != 0u64) { return r }
+  begin(o, at, tag, size)
+  putString(o, at +% 5u64, s)
+}
+
+// An empty password: the server refuses it, whatever the role's password is.
+internal fun writePassword(o: &mut Bytes, at: U64, password: &Bytes): U64 {
+  if (isErr(at)) { return at }
+  if (password.len == 0u64) { return E_ARG }
+  writeString(o, at, 112u64, password, SEND_PASSWORD)
+}
+
+// ---- queries --------------------------------------------------------------------------------
+
+internal fun writeParse(o: &mut Bytes, at: U64, name: &Bytes, sql: &Bytes,
+  types: &Slice<U32>): U64 {
+  if (isErr(at)) { return at }
+  if (longer(name) || longer(sql) || types.len > PARAMS_MAX) { return E_LONG }
+  val size = 5u64 +% name.len +% 1u64 +% sql.len +% 1u64 +% 2u64 +% 4u64 *% types.len
+  if (!sizeFits(size, SEND_LONG)) { return E_LONG }
+  if (hasZero(name) || hasZero(sql)) { return E_NUL }
+  val r = roomFor(o.len, at, size)
+  if (r != 0u64) { return r }
+  begin(o, at, 80u64, size)
+  var p = putString(o, at +% 5u64, name)
+  p = putString(o, p, sql)
+  wr16(o, p, types.len)
+  p = p +% 2u64
+  for (i in 0u64 until types.len) {
+    wr32(o, p, types[i].toU64())
+    p = p +% 4u64
+  }
+  at +% size
+}
+
+// Format codes: none (all text), one for all, or one for each of n; every code 0 or 1. n is
+// 2^64 - 1 when it is not known.
+internal fun formatsOk(f: &Slice<U16>, n: U64): Bool {
+  if (f.len > PARAMS_MAX || (f.len > 1u64 && n != NULL_LEN && f.len != n)) { return false }
+  for (i in 0u64 until f.len) { if (f[i] > 1u16) { return false } }
+  true
+}
+
+private inline fun putFormats(o: &mut Bytes, at: U64, f: &Slice<U16>): U64 {
+  wr16(o, at, f.len)
+  var p = at +% 2u64
+  for (i in 0u64 until f.len) {
+    wr16(o, p, f[i].toU64())
+    p = p +% 2u64
+  }
+  p
+}
+
+// Do n values, as the pgwire_param_* writers make them, fill `values`?
+internal fun valuesOk(values: &Bytes, n: U64): Bool {
+  var none: Array<U64, 1> = [0; 1]
+  readValues(values, 0u64, values.len, n, none) == 0u64
+}
+
+internal fun writeBind(o: &mut Bytes, at: U64, portal: &Bytes, name: &Bytes, formats: &Slice<U16>,
+  values: &Bytes, count: U64, results: &Slice<U16>): U64 {
+  if (isErr(at)) { return at }
+  if (longer(portal) || longer(name) || longer(values) || count > PARAMS_MAX) { return E_LONG }
+  if (!formatsOk(formats, count) || !formatsOk(results, NULL_LEN)) { return E_ARG }
+  val size = 5u64 +% portal.len +% 1u64 +% name.len +% 1u64 +% 2u64 +% 2u64 *% formats.len
+    +% 2u64 +% values.len +% 2u64 +% 2u64 *% results.len
+  if (!sizeFits(size, SEND_LONG)) { return E_LONG }
+  if (hasZero(portal) || hasZero(name)) { return E_NUL }
+  if (!valuesOk(values, count)) { return E_ARG }
+  val r = roomFor(o.len, at, size)
+  if (r != 0u64) { return r }
+  begin(o, at, 66u64, size)
+  var p = putString(o, at +% 5u64, portal)
+  p = putString(o, p, name)
+  p = putFormats(o, p, formats)
+  wr16(o, p, count)
+  p = putBytes(o, p +% 2u64, values)
+  putFormats(o, p, results)
+}
+
+// Describe (tag D) or Close (tag C) of a statement or a portal.
+internal fun writeNamed(o: &mut Bytes, at: U64, tag: U64, kind: U64, name: &Bytes): U64 {
+  if (isErr(at)) { return at }
+  if (kind != OF_PORTAL && kind != OF_STATEMENT) { return E_ARG }
+  if (longer(name)) { return E_LONG }
+  val size = 6u64 +% name.len +% 1u64
+  if (!sizeFits(size, SEND_SHORT)) { return E_LONG }
+  if (hasZero(name)) { return E_NUL }
+  val r = roomFor(o.len, at, size)
+  if (r != 0u64) { return r }
+  begin(o, at, tag, size)
+  wr8(o, at +% 5u64, kind)
+  putString(o, at +% 6u64, name)
+}
+
+internal fun writeExecute(o: &mut Bytes, at: U64, portal: &Bytes, maxRows: U64): U64 {
+  if (isErr(at)) { return at }
+  if (longer(portal) || maxRows > INT32_MAX) { return E_LONG }
+  val size = 5u64 +% portal.len +% 1u64 +% 4u64
+  if (!sizeFits(size, SEND_SHORT)) { return E_LONG }
+  if (hasZero(portal)) { return E_NUL }
+  val r = roomFor(o.len, at, size)
+  if (r != 0u64) { return r }
+  begin(o, at, 69u64, size)
+  val p = putString(o, at +% 5u64, portal)
+  wr32(o, p, maxRows)
+  at +% size
+}
+
+// A message that is its type byte and nothing more: Sync, Flush, Terminate.
+internal fun writeBare(o: &mut Bytes, at: U64, tag: U64): U64 {
+  if (isErr(at)) { return at }
+  val r = roomFor(o.len, at, 5u64)
+  if (r != 0u64) { return r }
+  begin(o, at, tag, 5u64)
+  at +% 5u64
+}
+
+// ---- parameter values -----------------------------------------------------------------------
+
+// One value in the form a Bind holds it: an Int32 length and the bytes; v's low `width` bytes,
+// big-endian (width 1, 2, 4 or 8).
+internal fun putNumber(o: &mut Bytes, at: U64, v: U64, width: U64): U64 {
+  val r = roomFor(o.len, at, 4u64 +% width)
+  if (r != 0u64) { return r }
+  wr32(o, at, width)
+  val p = at +% 4u64
+  if (width == 8u64) {
+    wr64(o, p, v)
+  } else if (width == 4u64) {
+    wr32(o, p, v & 0xFFFF_FFFFu64)
+  } else if (width == 2u64) {
+    wr16(o, p, v & 0xFFFFu64)
+  } else {
+    wr8(o, p, v & 0xFFu64)
+  }
+  p +% width
+}
+
+internal fun putNull(o: &mut Bytes, at: U64): U64 {
+  val r = roomFor(o.len, at, 4u64)
+  if (r != 0u64) { return r }
+  wr32(o, at, 0xFFFF_FFFFu64)
+  at +% 4u64
+}
+
+internal fun putValue(o: &mut Bytes, at: U64, v: &Bytes): U64 {
+  if (isErr(at)) { return at }
+  if (longer(v)) { return E_LONG }
+  val r = roomFor(o.len, at, 4u64 +% v.len)
+  if (r != 0u64) { return r }
+  wr32(o, at, v.len)
+  putBytes(o, at +% 4u64, v)
+}

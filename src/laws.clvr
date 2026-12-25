@@ -1,0 +1,264 @@
+package pgwire
+
+// The laws. All but poison_example, which is tested, are proven by Clever's kernel: `bv` ones
+// by bit-blasting, `simp` ones by rewriting. Most are about the functions the exports are made of, not about the exports: what
+// follows for those, and what is only tested, is in docs/DESIGN.md "What is proven".
+
+// ---- results (layout.clvr) ------------------------------------------------------------------
+
+law err_codes(code: U64): code > 255u64 || (isErr(PGWIRE_ERR | code) && !isErr(code))
+  proof by bv
+
+law codes_distinct(): PGWIRE_ERR < E_ARG && E_ARG < E_SPACE && E_SPACE < E_FULL && E_FULL < E_NUL
+  && E_NUL < E_LONG && E_LONG < E_SIZE && E_SIZE < E_MALFORMED && E_MALFORMED < E_UNEXPECTED
+  && E_UNEXPECTED < E_UNSUPPORTED && E_UNSUPPORTED < E_REFUSED && E_REFUSED < E_AUTH &&
+  E_AUTH < E_NULL
+  && E_NULL < E_WIDTH && E_WIDTH < E_VALUE && E_VALUE < E_STATE && E_STATE < E_ENDED
+  proof by bv
+
+// ---- frames (backend.clvr) ------------------------------------------------------------------
+
+law frame_inside(avail: U64, n: U64, limit: U64): limit > INT32_MAX
+  || isErr(frameCheck(avail, n, limit)) || frameCheck(avail, n, limit) == 0u64
+  || (frameCheck(avail, n, limit) >= 5u64 && frameCheck(avail, n, limit) <= avail
+      && frameCheck(avail, n, limit) == n + 1u64)
+  proof by bv
+
+law frame_verdict_early(a: U64, b: U64, n: U64, limit: U64): limit > INT32_MAX
+  || isErr(frameCheck(a, n, limit)) == isErr(frameCheck(b, n, limit))
+  proof by bv
+
+law frame_needs_more(avail: U64, n: U64, limit: U64): limit > INT32_MAX
+  || frameCheck(avail, n, limit) != 0u64 || (n <= limit && avail < n + 1u64)
+  proof by bv
+
+law value_inside(p: U64, end: U64, v: U64): end >= PGWIRE_ERR || v > 0xFFFF_FFFFu64
+  || isErr(valueNext(p, end, v)) || (p + 4u64 <= valueNext(p, end, v) && valueNext(p, end, v) <= end
+      && (v == 0xFFFF_FFFFu64 || valueNext(p, end, v) == p + 4u64 + v))
+  proof by bv
+
+law span_inside(size: U64, at: U64, n: U64, width: U64): spanCheck(size, at, n, width) != 0u64
+  || (n == width && at <= size && n <= size - at)
+  proof by bv
+
+law signed_fields(v: U64): v > 0xFFFFu64
+  || (signed16(v) & 0xFFFFu64 == v && (signed16(v) >= 0x8000u64) == (v >= 0x8000u64))
+  proof by bv
+
+law signed_wide_fields(v: U64): v > 0xFFFF_FFFFu64 || (signed32(v) & 0xFFFF_FFFFu64 == v
+    && (signed32(v) >= 0x8000_0000u64) == (v >= 0x8000_0000u64))
+  proof by bv
+
+// ---- phases and steps (backend.clvr, reply.clvr) --------------------------------------------
+
+law ready_needs_auth(ph: U64, tag: U64, code: U64): phaseNext(ph, tag, code) != PH_READY
+  || ph == PH_READY || (ph == PH_STARTING && tag == MSG_READY)
+  proof by bv
+
+law starting_needs_ok(ph: U64, tag: U64, code: U64): phaseNext(ph, tag, code) != PH_STARTING
+  || ph == PH_STARTING || (ph == PH_AUTH && tag == MSG_AUTH && code == AUTH_OK)
+  proof by bv
+
+law ended_is_final(tag: U64, code: U64): !phaseFits(PH_ENDED, tag)
+  && phaseNext(PH_ENDED, tag, code) == PH_ENDED
+  proof by bv
+
+// ---- authentication (backend.clvr) ----------------------------------------------------------
+
+law auth_ok_needs_accept(accept: U64, last: U64): !authAccepted(accept, last, AUTH_OK)
+  || ((accept & acceptBit(last)) != 0u64 && last != AUTH_SASL && last != AUTH_SASL_CONTINUE)
+  proof by bv
+
+law auth_sasl_is_final(last: U64): authAccepted(ACCEPT_SASL, last, AUTH_OK)
+  == (last == AUTH_SASL_FINAL)
+  proof by bv
+
+law auth_none_is_asked_for(accept: U64): authAccepted(accept, 0u64, AUTH_OK)
+  == ((accept & ACCEPT_NONE) != 0u64)
+  proof by bv
+
+law auth_clear_is_asked_for(accept: U64, last: U64): authAccepted(accept, last, AUTH_CLEARTEXT)
+  == ((accept & ACCEPT_PASSWORD) != 0u64)
+  proof by bv
+
+law step_width(step: U64, tag: U64): stepNext(step, tag) < 32u64
+  proof by bv
+
+law step_ready(step: U64): (stepNext(step, MSG_READY) != STEP_BAD) == (step == STEP_SYNC
+    || step == STEP_QUERY || step == STEP_QUERY_FAILED || step == STEP_SYNC_FAILED)
+  proof by bv
+
+law step_row(step: U64): stepNext(step, MSG_ROW)
+  == (if (step == STEP_EXECUTE || step == STEP_QUERY_ROWS) { step } else { STEP_BAD })
+  proof by bv
+
+law async_no_step(step: U64, tag: U64): !isAsync(tag) || stepNext(step, tag) == STEP_BAD
+  proof by bv
+
+law step_error(step: U64): step < STEP_PARSE || step > STEP_CLOSE
+  || stepNext(step, MSG_ERROR) == STEP_SKIPPING
+  proof by bv
+
+// ---- the reply queue (reply.clvr) -----------------------------------------------------------
+
+law word_fifo(w: U64, s: U64): s > 31u64 || (wordTotal(wordNext(w, s)) == wordTotal(w)
+    && (if (s == STEP_NONE) { (wordNext(w, s) & STEPS_MASK) == (w & STEPS_MASK) >> 5u64 } else {
+  wordNext(w, s) >> 5u64 == w >> 5u64 && wordStep(wordNext(w, s)) == s
+}))
+  proof by bv
+
+law row_keeps_word(w: U64): stepNext(wordStep(w), MSG_ROW) == STEP_BAD
+  || wordNext(w, stepNext(wordStep(w), MSG_ROW)) == w
+  proof by bv
+
+law word_sync_kept(w: U64, s: U64): s > 31u64 || wordLeft(w) <= 1u64
+  || wordSyncs(wordNext(w, s)) == wordSyncs(w)
+  proof by bv
+
+law word_last_is_top(w: U64, s: U64, k: U64): s == 0u64 || s > 31u64 || k > 11u64
+  || w >= (1u64 << ((5u64 * k) & 63u64)) || (wordLast(w | (s << ((5u64 * k) & 63u64))) == s
+      && wordLeft(w | (s << ((5u64 * k) & 63u64))) == k + 1u64)
+  proof by bv
+
+law place_inside(w: U64): wordTotal(w) == 0u64 || wordLeft(w) == 0u64
+  || wordLeft(w) > wordTotal(w) || wordPlace(w) < wordTotal(w)
+  proof by bv
+
+law slot_inside(r: U64, cap: U64): !capOk(cap) || slotOf(r, cap) < cap
+  proof by bv
+
+law slots_distinct(a: U64, b: U64, cap: U64): !capOk(cap) || a == b || b -% a >= cap
+  || slotOf(a, cap) != slotOf(b, cap)
+  proof by bv
+
+law skipped_after_failed(failed: U64, sync: U64, w: U64): failed > sync
+  || skippedCount(failed, sync, w) <= sync - failed
+  proof by bv
+
+law skipped_none_own(failed: U64, w: U64): skippedCount(failed, failed, w) == 0u64
+  proof by bv
+
+law oldest_is_not_over(head: U64, tail: U64, over: U64): over > 1u64 || head == 0u64 || head > tail
+  || oldestOf(head, tail, over) == 0u64
+  || (oldestOf(head, tail, over) >= head + over && oldestOf(head, tail, over) < tail)
+  proof by bv
+
+law wait_for_sync(head: U64, tail: U64, over: U64, place: U64, synced: U64, flushed: U64, fa: U64):
+  head == tail || (waitOf(head, tail, over, place, synced, flushed, fa) == WAIT_SYNC)
+  == (over == 1u64 && synced <= head)
+  proof by bv
+
+law wait_for_flush(head: U64, tail: U64, over: U64, place: U64, synced: U64, flushed: U64, fa: U64):
+  head == tail || (waitOf(head, tail, over, place, synced, flushed, fa) == WAIT_FLUSH)
+  == (over != 1u64 && (flushed < head || (flushed == head && place >= fa)))
+  proof by bv
+
+// ---- many rows (rows.clvr) -----------------------------------------------------------------
+
+// pgwire_rows takes a row exactly when pgwire_next's header checks pass for it and its count is
+// the width: the size is the frame check's, and a length field below 6 is refused.
+law row_size_is_next(avail: U64, n: U64, count: U64, width: U64, limit: U64): limit > INT32_MAX
+  || (rowSize(avail, n, count, width, limit) != 0u64) == (lengthFits(MSG_ROW, n) && count == width
+      && !isErr(frameCheck(avail, n, limit)) && frameCheck(avail, n, limit) != 0u64)
+  proof by bv
+
+law row_size_value(avail: U64, n: U64, count: U64, width: U64, limit: U64): limit > INT32_MAX
+  || rowSize(avail, n, count, width, limit) == 0u64
+  || (rowSize(avail, n, count, width, limit) == frameCheck(avail, n, limit)
+      && rowSize(avail, n, count, width, limit) == n + 1u64
+      && rowSize(avail, n, count, width, limit) >= 7u64
+      && rowSize(avail, n, count, width, limit) <= avail)
+  proof by bv
+
+// the rows' step test is the one pgwire_next makes of a DataRow
+law rows_step_is_next(step: U64): rowStep(step) == (stepNext(step, MSG_ROW) != STEP_BAD)
+  proof by bv
+
+// colNext is valueNext
+law col_next_is_value_next(p: U64, end: U64, v: U64): colNext(p, end, v) == valueNext(p, end, v)
+  proof by bv
+
+// and what the second pass adds is what colNext found
+law col_skip_is_value_next(p: U64, end: U64, v: U64): isErr(valueNext(p, end, v))
+  || valueNext(p, end, v) == colSkip(p, v)
+  proof by bv
+
+// the room test leaves the words it writes inside spans
+law row_room_inside(k: U64, w2: U64, len: U64): !rowRoom(k, w2, len)
+  || (k <= len && w2 <= len - k && k + w2 <= len)
+  proof by bv
+
+// a span's offset from `at` is not cut by the U32 it is written in: the value begins inside
+// the row, which ends at most SPAN_MAX bytes on
+law span_offset_exact(at: U64, u: U64, e: U64): at > u || u > e || e - u < 4u64
+  || e - at > SPAN_MAX || (u + 4u64 - at).truncU32().toU64() == u + 4u64 - at
+  proof by bv
+
+// and NULL's length word, the Int32 -1 as it came, is NULL_SPAN
+law span_null_word(x: U64): x != 0xFFFF_FFFFu64 || x.truncU32() == NULL_SPAN
+  proof by bv
+
+// ---- loops, by the contracts of stringEnd and syncAhead -------------------------------------
+
+law string_end_inside(b: Bytes, from: U64, end: U64): from > end || (from <= stringEnd(b, from, end)
+    && stringEnd(b, from, end) <= end)
+  proof by simp
+
+law sync_inside(q: Array<U64, 4>, head: U64, tail: U64): head > tail
+  || (head <= syncAhead(q, head, tail, 4u64) && syncAhead(q, head, tail, 4u64) <= tail)
+  proof by simp
+
+law next_gate(magic: U64, err: U64, at: U64, end: U64, size: U64, qlen: U64, cap: U64): (if (
+  magic != ST_MAGIC_V) { nextGate(magic, err, at, end, size, qlen, cap) == E_STATE } else if (
+    err != 0u64) { nextGate(magic, err, at, end, size, qlen, cap) == err } else {
+  nextGate(magic, err, at, end, size, qlen, cap) != 0u64
+    || (at <= end && end <= size && qlen == cap)
+})
+  proof by bv
+
+// ---- two exports: pgwire_track, pgwire_int4 -------------------------------------------------
+
+private fun trackOn(st: &Array<U64, 24>, b: &Bytes, at: U64, end: U64): U64 {
+  var s = [0u64; 24]
+  s.copyFrom(st)
+  var q: Array<U64, 2> = [0; 2]
+  trackRequest(s, q, b, at, end)
+}
+
+law track_keeps_error(st: Array<U64, 24>, b: Bytes, at: U64, end: U64): st[ST_MAGIC] != ST_MAGIC_V
+  || st[ST_ERR] == 0u64 || trackOn(st, b, at, end) == st[ST_ERR]
+  proof by simp
+
+law track_needs_ready(st: Array<U64, 24>, b: Bytes, at: U64, end: U64): st[ST_PHASE] == PH_READY
+  || st[ST_ERR] != 0u64 || trackOn(st, b, at, end) == E_STATE
+  proof by simp
+
+private fun poisoned(): U64 {
+  var s = [0u64; 24]
+  s[ST_MAGIC] = ST_MAGIC_V
+  s[ST_ERR] = E_SIZE
+  var q: Array<U64, 2> = [0; 2]
+  trackRequest(s, q, b"", 0u64, 0u64)
+}
+
+law poison_example(): poisoned() == E_SIZE
+
+private fun int4On(b: &Bytes, at: U64, n: U64): U64 {
+  var v: Array<I64, 1> = [0; 1]
+  readInt(b, at, n, 4u64, v)
+}
+
+law int4_inside(b: Bytes, at: U64, n: U64): int4On(b, at, n) != 0u64
+  || (n == 4u64 && at <= b.len && n <= b.len - at)
+  proof by simp
+
+law int4_example(): int4On(b"\x00\x00\x00\x07", 0u64, 4u64) == 0u64
+  proof by simp
+
+law sync_has_room(head: U64, tail: U64, cap: U64, w: U64): !capOk(cap) || wordSyncs(w)
+  || !queueRoom(head, tail, cap, w) || queueRoom(head, tail +% 1u64, cap, STEP_SYNC)
+  proof by bv
+
+law room_inside(head: U64, tail: U64, cap: U64, w: U64): !capOk(cap)
+  || !queueRoom(head, tail, cap, w) || tail -% head < cap
+  proof by bv

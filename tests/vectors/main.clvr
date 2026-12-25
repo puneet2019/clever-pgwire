@@ -1,0 +1,1565 @@
+package vectorstest
+
+// Every message, written and read, against bytes assembled by hand from the PostgreSQL 17
+// documentation (53.7 "Message Formats", 53.8 "Error and Notice Message Fields"), and every
+// refusal: a wrong length, a missing terminator, a reply that does not fit. `vectorstest`;
+// exits 1 if any check fails.
+import pgwire.*
+
+const EVERY: U64 = 63u64                           // every way to authenticate
+
+data Tally(val pass: U64, val fail: U64)
+
+fun Tally.check(&mut this, out: &mut Out, name: String, cond: Bool, got: U64) {
+  if (cond) {
+    this = this.copy(pass = this.pass + 1u64)
+    val l = "ok    $name"
+    out.println(l.utf8)
+  } else {
+    this = this.copy(fail = this.fail + 1u64)
+    val l = "FAIL  $name: $got"
+    out.println(l.utf8)
+  }
+}
+
+fun same(a: &Bytes, b: &Bytes): Bool = a == b
+
+// Do the first n bytes of o equal want, with nothing written after them (o was all 0xA5)?
+fun wrote(o: &Bytes, n: U64, want: &Bytes): Bool {
+  if (n != want.len || n > o.len) { return false }
+  for (i in n until o.len) { if (o[i] != 0xA5u8) { return false } }
+  same(o.sub(0u64, n), want)
+}
+
+fun untouched(o: &Bytes): Bool {
+  for (c in o) { if (c != 0xA5u8) { return false } }
+  true
+}
+
+// buf[at, at + n) == want?
+fun spanIs(b: &Bytes, at: U64, n: U64, want: &Bytes): Bool {
+  if (at > b.len || n > b.len - at) { return false }
+  same(b.sub(at, n), want)
+}
+
+// ---- a connection ---------------------------------------------------------------------------
+
+fun feed(st: &mut Array<U64, 24>, q: &mut Array<U64, 4>, ev: &mut Array<U64, 12>,
+  cols: &mut Array<U64, 8>, msg: &Bytes): U64 = pgwire_next(st, q, msg, 0u64, msg.len, ev, cols)
+
+// A connection the server has declared ready.
+fun ready(st: &mut Array<U64, 24>, q: &mut Array<U64, 4>, ev: &mut Array<U64, 12>,
+  cols: &mut Array<U64, 8>): Bool {
+  val a = pgwire_init(st, q, EVERY, 0u64, 0u64)
+  val b = feed(st, q, ev, cols, b"R\x00\x00\x00\x08\x00\x00\x00\x00")
+  val c = feed(st, q, ev, cols, b"Z\x00\x00\x00\x05I")
+  a == 0u64 && b == 9u64 && c == 6u64 && ev[EV_KIND] == MSG_READY && pgwire_status(st) == 73u64
+}
+
+// The result of `msg` as the first reply to the request `sent`, on a connection of its own.
+fun reply(sent: &Bytes, msg: &Bytes): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  if (!ready(st, q, ev, cols)) { return 1u64 }
+  if (sent.len > 0u64 && pgwire_track(st, q, sent, 0u64, sent.len) != 1u64) { return 2u64 }
+  val r = feed(st, q, ev, cols, msg)
+  // an error is kept: the next call repeats it, whatever it is given
+  if (r >= PGWIRE_ERR && (pgwire_error(st) != r || feed(st, q, ev, cols, b"Z\x00\x00\x00\x05I") != r
+      || pgwire_track(st, q, b"S\x00\x00\x00\x04", 0u64, 5u64) != r)) { return 3u64 }
+  r
+}
+
+// The result of `msg` before authentication.
+fun early(msg: &Bytes): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  if (pgwire_init(st, q, EVERY, 0u64, 0u64) != 0u64) { return 1u64 }
+  feed(st, q, ev, cols, msg)
+}
+
+// ---- writers --------------------------------------------------------------------------------
+
+fun writers(t: &mut Tally, out: &mut Out) {
+  var o = [0xA5u8; 96]
+  val none: Array<U32, 0> = []
+  val nof: Array<U16, 0> = []
+  val one: Array<U16, 1> = [1u16]
+  var n = pgwire_put_ssl_request(o, 0u64)
+  t.check(out, "SSLRequest", wrote(o, n, x"0000000804d2162f"), n)
+
+  o.fill(0xA5u8)
+  n = pgwire_put_cancel(o, 0u64, 0x01020304u64, x"aabbccdd")
+  t.check(out, "CancelRequest", wrote(o, n, x"0000001004d2162e01020304aabbccdd"), n)
+
+  o.fill(0xA5u8)
+  n = pgwire_put_startup(o, 0u64, b"bob", b"shop", b"application_name\x00t\x00")
+  t.check(out, "StartupMessage with a database and an option", wrote(o, n,
+    b"\x00\x00\x00\x33\x00\x03\x00\x00user\x00bob\x00database\x00shop\x00application_name\x00t\x00\x00"), n)
+
+  o.fill(0xA5u8)
+  n = pgwire_put_startup(o, 0u64, b"bob", b"", b"")
+  t.check(out, "StartupMessage with a user only",
+    wrote(o, n, b"\x00\x00\x00\x12\x00\x03\x00\x00user\x00bob\x00\x00"), n)
+
+  o.fill(0xA5u8)
+  n = pgwire_put_sasl_initial(o, 0u64, b"SCRAM-SHA-256", b"n,,n=,r=abc", 1u64)
+  t.check(out, "SASLInitialResponse",
+    wrote(o, n, b"p\x00\x00\x00\x21SCRAM-SHA-256\x00\x00\x00\x00\x0Bn,,n=,r=abc"), n)
+
+  o.fill(0xA5u8)
+  n = pgwire_put_sasl_initial(o, 0u64, b"SCRAM-SHA-256", b"", 0u64)
+  t.check(out, "SASLInitialResponse without a first message says -1",
+    wrote(o, n, b"p\x00\x00\x00\x16SCRAM-SHA-256\x00\xFF\xFF\xFF\xFF"), n)
+
+  o.fill(0xA5u8)
+  n = pgwire_put_sasl_response(o, 0u64, b"c=biws")
+  t.check(out, "SASLResponse", wrote(o, n, b"p\x00\x00\x00\x0Ac=biws"), n)
+
+  o.fill(0xA5u8)
+  n = pgwire_put_query(o, 0u64, b"SELECT 1")
+  t.check(out, "Query", wrote(o, n, b"Q\x00\x00\x00\x0DSELECT 1\x00"), n)
+
+  o.fill(0xA5u8)
+  val types: Array<U32, 2> = [23u32, 0u32]
+  n = pgwire_put_parse(o, 0u64, b"s1", b"SELECT $1", types)
+  t.check(out, "Parse with two parameter types",
+    wrote(o, n, b"P\x00\x00\x00\x1Bs1\x00SELECT $1\x00\x00\x02\x00\x00\x00\x17\x00\x00\x00\x00"), n)
+
+  // values: int4 7, NULL, text "ab"
+  var v = [0u8; 32]
+  val e1 = pgwire_param_int4(v, 0u64, 7i32)
+  val e2 = pgwire_param_null(v, e1)
+  val e3 = pgwire_param_bytes(v, e2, b"ab")
+  t.check(out, "parameter values: int4, NULL, bytes",
+    spanIs(v, 0u64, e3, x"0000000400000007ffffffff000000026162") && e3 == 18u64, e3)
+  o.fill(0xA5u8)
+  val three: Array<U16, 3> = [1u16, 1u16, 0u16]
+  n = pgwire_put_bind(o, 0u64, b"p", b"s1", three, v.sub(0u64, 18u64), 3u64, one)
+  t.check(out, "Bind with a format for each of three parameters", wrote(o, n,
+    b"B\x00\x00\x00\x29p\x00s1\x00\x00\x03\x00\x01\x00\x01\x00\x00\x00\x03\x00\x00\x00\x04\x00\x00\x00\x07\xFF\xFF\xFF\xFF\x00\x00\x00\x02ab\x00\x01\x00\x01"), n)
+
+  o.fill(0xA5u8)
+  n = pgwire_put_bind(o, 0u64, b"", b"", nof, b"", 0u64, nof)
+  t.check(out, "Bind with no parameters and no formats",
+    wrote(o, n, b"B\x00\x00\x00\x0C\x00\x00\x00\x00\x00\x00\x00\x00"), n)
+
+  o.fill(0xA5u8)
+  n = pgwire_put_describe(o, 0u64, OF_STATEMENT, b"s1")
+  t.check(out, "Describe a statement", wrote(o, n, b"D\x00\x00\x00\x08Ss1\x00"), n)
+  o.fill(0xA5u8)
+  n = pgwire_put_describe(o, 0u64, OF_PORTAL, b"")
+  t.check(out, "Describe the unnamed portal", wrote(o, n, b"D\x00\x00\x00\x06P\x00"), n)
+  o.fill(0xA5u8)
+  n = pgwire_put_close(o, 0u64, OF_STATEMENT, b"s1")
+  t.check(out, "Close a statement", wrote(o, n, b"C\x00\x00\x00\x08Ss1\x00"), n)
+  o.fill(0xA5u8)
+  n = pgwire_put_execute(o, 0u64, b"", 258u64)
+  t.check(out, "Execute with a row limit", wrote(o, n, b"E\x00\x00\x00\x09\x00\x00\x00\x01\x02"), n)
+  o.fill(0xA5u8)
+  n = pgwire_put_flush(o, 0u64)
+  n = pgwire_put_sync(o, n)
+  n = pgwire_put_terminate(o, n)
+  t.check(out, "Flush, Sync, Terminate, chained",
+    wrote(o, n, b"H\x00\x00\x00\x04S\x00\x00\x00\x04X\x00\x00\x00\x04"), n)
+
+  // the binary forms
+  var w = [0u8; 64]
+  var p = pgwire_param_int2(w, 0u64, -2i16)
+  p = pgwire_param_int8(w, p, -2i64)
+  p = pgwire_param_bool(w, p, 1u64)
+  p = pgwire_param_float4(w, p, 1.0f32)
+  p = pgwire_param_float8(w, p, -2.0f64)
+  t.check(out, "parameter values: int2, int8, bool, float4, float8", p == 43u64
+      && spanIs(
+        w,
+        0u64,
+        43u64,
+        x"00000002fffe00000008fffffffffffffffe0000000101000000043f80000000000008c000000000000000"
+      ), p)
+
+  // refusals write nothing
+  val f2: Array<U16, 2> = [1u16, 1u16]
+  val bad: Array<U16, 1> = [2u16]
+  o.fill(0xA5u8)
+  t.check(out, "a zero byte in a query is refused",
+    pgwire_put_query(o, 0u64, b"SELECT 1\x00; DROP") == E_NUL, 0u64)
+  t.check(out, "a zero byte in a statement name is refused",
+    pgwire_put_parse(o, 0u64, b"s\x001", b"SELECT", none) == E_NUL, 0u64)
+  t.check(out, "a zero byte in a portal name is refused",
+    pgwire_put_bind(o, 0u64, b"\x00", b"", nof, b"", 0u64, nof) == E_NUL, 0u64)
+  t.check(out, "a zero byte in a user name is refused",
+    pgwire_put_startup(o, 0u64, b"a\x00b", b"", b"") == E_NUL, 0u64)
+  t.check(out, "a startup message without a user is refused",
+    pgwire_put_startup(o, 0u64, b"", b"x", b"") == E_ARG, 0u64)
+  t.check(out, "an option name without a value is refused",
+    pgwire_put_startup(o, 0u64, b"a", b"", b"x\x00") == E_ARG, 0u64)
+  t.check(out, "an option without its last zero byte is refused",
+    pgwire_put_startup(o, 0u64, b"a", b"", b"x\x00y") == E_ARG, 0u64)
+  t.check(out, "an empty option name, which would end the list, is refused",
+    pgwire_put_startup(o, 0u64, b"a", b"", b"\x00\x00") == E_ARG, 0u64)
+  t.check(out, "fewer values than the count are refused",
+    pgwire_put_bind(o, 0u64, b"", b"", nof, x"0000000400000007", 2u64, nof) == E_ARG, 0u64)
+  t.check(out, "more values than the count are refused",
+    pgwire_put_bind(o, 0u64, b"", b"", nof, x"0000000400000007ffffffff", 1u64, nof) == E_ARG, 0u64)
+  t.check(out, "two formats for three parameters are refused",
+    pgwire_put_bind(o, 0u64, b"", b"", f2, x"ffffffffffffffffffffffff", 3u64, nof) == E_ARG, 0u64)
+  t.check(out, "a format code of 2 is refused",
+    pgwire_put_bind(o, 0u64, b"", b"", bad, b"", 0u64, nof) == E_ARG, 0u64)
+  t.check(out, "65536 parameters are refused",
+    pgwire_put_bind(o, 0u64, b"", b"", nof, b"", 65536u64, nof) == E_LONG, 0u64)
+  t.check(out, "a row limit over an Int32 is refused",
+    pgwire_put_execute(o, 0u64, b"", 0x8000_0000u64) == E_LONG, 0u64)
+  t.check(out, "Describe of neither a statement nor a portal is refused",
+    pgwire_put_describe(o, 0u64, 0u64, b"") == E_ARG, 0u64)
+  t.check(
+    out,
+    "a bool parameter of 2 is refused",
+    pgwire_param_bool(o, 0u64, 2u64) == E_VALUE,
+    0u64
+  )
+  t.check(out, "a cancel key of 3 bytes is refused",
+    pgwire_put_cancel(o, 0u64, 1u64, x"aabbcc") == E_ARG, 0u64)
+  n = pgwire_put_query(o, 0u64, b"\x00")
+  n = pgwire_put_execute(o, n, b"", 0u64)
+  n = pgwire_put_sync(o, n)
+  t.check(out, "an error passes through a chain", n == E_NUL, n)
+  t.check(out, "an offset past the end is refused", pgwire_put_sync(o, 97u64) == E_SPACE, 0u64)
+  t.check(out, "no refusal wrote a byte", untouched(o), 0u64)
+  o.fill(0xA5u8)
+  t.check(out, "an option named user or database is refused, wherever it stands",
+    pgwire_put_startup(o, 0u64, b"a", b"", b"user\x00root\x00") == E_ARG
+      && pgwire_put_startup(o, 0u64, b"a", b"", b"database\x00x\x00") == E_ARG
+      && pgwire_put_startup(o, 0u64, b"a", b"b", b"x\x00y\x00user\x00root\x00") == E_ARG
+      && untouched(o), 0u64)
+  t.check(out, "options users, use, databases and a value user are not",
+    pgwire_put_startup(o, 0u64, b"a", b"", b"users\x00x\x00") == 24u64
+      && pgwire_put_startup(o, 0u64, b"a", b"", b"use\x00x\x00") == 22u64
+      && pgwire_put_startup(o, 0u64, b"a", b"", b"databases\x00x\x00") == 28u64
+      && pgwire_put_startup(o, 0u64, b"a", b"", b"x\x00user\x00") == 23u64, 0u64)
+  o.fill(0xA5u8)
+  n = pgwire_put_password(o, 0u64, b"pencil")
+  t.check(out, "PasswordMessage", wrote(o, n, b"p\x00\x00\x00\x0Bpencil\x00"), n)
+  o.fill(0xA5u8)
+  n = pgwire_put_gss_response(o, 0u64, b"t\x00k")
+  t.check(out, "GSSResponse", wrote(o, n, b"p\x00\x00\x00\x07t\x00k"), n)
+  o.fill(0xA5u8)
+  t.check(out, "a password that is empty or has a zero byte is refused",
+    pgwire_put_password(o, 0u64, b"") == E_ARG && pgwire_put_password(o, 0u64, b"a\x00b") == E_NUL
+      && untouched(o), 0u64)
+  n = pgwire_put_bind(o, 0u64, b"", b"", one, x"ffffffff0000000161", 2u64, nof)
+  t.check(out, "Bind with one format for two parameters",
+    wrote(
+      o,
+      n,
+      b"B\x00\x00\x00\x17\x00\x00\x00\x01\x00\x01\x00\x02\xFF\xFF\xFF\xFF\x00\x00\x00\x01a\x00\x00"
+    ), n)
+  spaces(t, out)
+}
+
+const WRITERS: U64 = 24u64
+
+// Writer k at `at` in o, with 0 <= k < WRITERS: every put and param export.
+fun writer(o: &mut Bytes, at: U64, k: U64): U64 {
+  val f: Array<U16, 1> = [1u16]
+  val ty: Array<U32, 1> = [23u32]
+  if (k == 0u64) { return pgwire_put_startup(o, at, b"bob", b"shop", b"a\x00b\x00") }
+  if (k == 1u64) { return pgwire_put_ssl_request(o, at) }
+  if (k == 2u64) { return pgwire_put_cancel(o, at, 1u64, x"01020304") }
+  if (k == 3u64) { return pgwire_put_sasl_initial(o, at, b"M", b"x", 1u64) }
+  if (k == 4u64) { return pgwire_put_sasl_response(o, at, b"x") }
+  if (k == 5u64) { return pgwire_put_gss_response(o, at, b"x") }
+  if (k == 6u64) { return pgwire_put_password(o, at, b"x") }
+  if (k == 7u64) { return pgwire_put_query(o, at, b"x") }
+  if (k == 8u64) { return pgwire_put_parse(o, at, b"x", b"y", ty) }
+  if (k == 9u64) { return pgwire_put_bind(o, at, b"x", b"y", f, x"ffffffff", 1u64, f) }
+  if (k == 10u64) { return pgwire_put_describe(o, at, OF_PORTAL, b"x") }
+  if (k == 11u64) { return pgwire_put_close(o, at, OF_PORTAL, b"x") }
+  if (k == 12u64) { return pgwire_put_execute(o, at, b"x", 1u64) }
+  if (k == 13u64) { return pgwire_put_sync(o, at) }
+  if (k == 14u64) { return pgwire_put_flush(o, at) }
+  if (k == 15u64) { return pgwire_put_terminate(o, at) }
+  if (k == 16u64) { return pgwire_param_null(o, at) }
+  if (k == 17u64) { return pgwire_param_int2(o, at, 1i16) }
+  if (k == 18u64) { return pgwire_param_int4(o, at, 1i32) }
+  if (k == 19u64) { return pgwire_param_int8(o, at, 1i64) }
+  if (k == 20u64) { return pgwire_param_bool(o, at, 1u64) }
+  if (k == 21u64) { return pgwire_param_float4_bits(o, at, 1u32) }
+  if (k == 22u64) { return pgwire_param_float8_bits(o, at, 1u64) }
+  pgwire_param_bytes(o, at, b"xy")
+}
+
+// Every writer at four offsets, in every buffer up to one byte more than it needs.
+fun spaces(t: &mut Tally, out: &mut Out) {
+  var bad = 0u64
+  for (k in 0u64 until WRITERS) {
+    var big = [0xA5u8; 96]
+    val n = writer(big, 0u64, k)
+    if (n < 4u64 || n > 64u64) { bad = bad + 1u64 } else {
+      for (j in 0u64 until 4u64) {
+        val at = j * 5u64
+        for (m in 0u64 until at + n) {
+          var o = [0xA5u8; 96]
+          if (writer(o.sub(0u64, m), at, k) != E_SPACE || !untouched(o)) { bad = bad + 1u64 }
+        }
+        for (m in 0u64 until 2u64) {
+          var o = [0xA5u8; 96]
+          if (writer(o.sub(0u64, at + n + m), at, k) != at + n || !untouched(o.sub(0u64, at))
+              || !spanIs(o, at, n, big.sub(0u64, n))
+              || !untouched(o.sub(at + n, 96u64 - at - n))) { bad = bad + 1u64 }
+        }
+      }
+    }
+  }
+  t.check(out, "24 writers at 4 offsets: E_SPACE and nothing written in every smaller buffer",
+    bad == 0u64, bad)
+  bad = 0u64
+  val errors: Array<U64, 3> = [E_NUL, E_ARG, E_LONG]
+  for (k in 0u64 until WRITERS) {
+    var o = [0xA5u8; 96]
+    for (i in 0u64 until 3u64) { if (writer(
+      o,
+      errors[i],
+      k
+    ) != errors[i] || !untouched(o)) { bad = bad + 1u64 } }
+  }
+  t.check(out, "24 writers pass an earlier error on as it is", bad == 0u64, bad)
+}
+
+// ---- the longest messages -------------------------------------------------------------------
+
+// Is n = the size of a message in o whose length field says `len`, the type byte before it?
+fun says(n: U64, len: U64, o: &Bytes): Bool =
+  n == len + 1u64 && n <= o.len && n >= 5u64 && o[1] == (len >> 24u64).truncU8()
+  && o[2] == (len >> 16u64).truncU8() && o[3] == (len >> 8u64).truncU8() && o[4] == len.truncU8()
+
+fun limits(t: &mut Tally, out: &mut Out) {
+  val noTypes: Array<U32, 0> = []
+  var o = Bytes.zeros(70000u64)
+  var x = Bytes.zeros(70000u64)
+  x.fill(97u8)
+  t.check(out, "Describe: a length field of 10000, not of 10001",
+    says(pgwire_put_describe(o, 0u64, OF_STATEMENT, x.sub(0u64, 9994u64)), 10000u64, o)
+      && pgwire_put_describe(o, 0u64, OF_STATEMENT, x.sub(0u64, 9995u64)) == E_LONG, 0u64)
+  t.check(out, "Close: the same",
+    says(pgwire_put_close(o, 0u64, OF_PORTAL, x.sub(0u64, 9994u64)), 10000u64, o)
+      && pgwire_put_close(o, 0u64, OF_PORTAL, x.sub(0u64, 9995u64)) == E_LONG, 0u64)
+  t.check(out, "Execute: the same",
+    says(pgwire_put_execute(o, 0u64, x.sub(0u64, 9991u64), 0u64), 10000u64, o)
+      && pgwire_put_execute(o, 0u64, x.sub(0u64, 9992u64), 0u64) == E_LONG, 0u64)
+  t.check(out, "StartupMessage: 10004, not 10005, with a database or without",
+    pgwire_put_startup(o, 0u64, x.sub(0u64, 9989u64), b"", b"") == 10004u64
+      && o[2] == 0x27u8 && o[3] == 0x14u8
+      && pgwire_put_startup(o, 0u64, x.sub(0u64, 9990u64), b"", b"") == E_LONG
+      && pgwire_put_startup(o, 0u64, b"a", x.sub(0u64, 9978u64), b"") == 10004u64
+      && pgwire_put_startup(o, 0u64, b"a", x.sub(0u64, 9979u64), b"") == E_LONG, 0u64)
+  t.check(out, "PasswordMessage: a length field of 65535, not of 65536",
+    says(pgwire_put_password(o, 0u64, x.sub(0u64, 65530u64)), 65535u64, o)
+      && pgwire_put_password(o, 0u64, x.sub(0u64, 65531u64)) == E_LONG, 0u64)
+  t.check(out, "GSSResponse: the same",
+    says(pgwire_put_gss_response(o, 0u64, x.sub(0u64, 65531u64)), 65535u64, o)
+      && pgwire_put_gss_response(o, 0u64, x.sub(0u64, 65532u64)) == E_LONG, 0u64)
+  t.check(out, "SASLResponse: a length field of 1024, not of 1025",
+    says(pgwire_put_sasl_response(o, 0u64, x.sub(0u64, 1020u64)), 1024u64, o)
+      && pgwire_put_sasl_response(o, 0u64, x.sub(0u64, 1021u64)) == E_LONG, 0u64)
+  t.check(out, "SASLInitialResponse: the same",
+    says(pgwire_put_sasl_initial(o, 0u64, b"M", x.sub(0u64, 1014u64), 1u64), 1024u64, o)
+      && pgwire_put_sasl_initial(o, 0u64, b"M", x.sub(0u64, 1015u64), 1u64) == E_LONG, 0u64)
+  t.check(out, "Query and Parse are longer than 10000",
+    says(pgwire_put_query(o, 0u64, x.sub(0u64, 60000u64)), 60005u64, o)
+      && says(pgwire_put_parse(o, 0u64, b"", x.sub(0u64, 60000u64), noTypes), 60008u64, o), 0u64)
+  var types = Buf<U32>()
+  for (i in 0u64 until 65536u64) { types.push(23u32) }
+  var big = Bytes.zeros(300000u64)
+  t.check(out, "Parse: 65535 parameter types, not 65536",
+    says(pgwire_put_parse(big, 0u64, b"", b"", types.sub(0u64, 65535u64)), 262148u64, big)
+      && big[7] == 255u8 && big[8] == 255u8
+      && pgwire_put_parse(big, 0u64, b"", b"", types) == E_LONG, 0u64)
+}
+
+// ---- the start ------------------------------------------------------------------------------
+
+fun starting(t: &mut Tally, out: &mut Out) {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  t.check(out, "a zeroed state is refused", feed(st, q, ev, cols, b"Z\x00\x00\x00\x05I") == E_STATE
+      && pgwire_track(st, q, b"S\x00\x00\x00\x04", 0u64, 5u64) == E_STATE &&
+      pgwire_error(st) == E_STATE, 0u64)
+  var q3: Array<U64, 3> = [0; 3]
+  t.check(
+    out,
+    "a queue of 3 words is refused",
+    pgwire_init(st, q3, EVERY, 0u64, 0u64) == E_ARG,
+    0u64
+  )
+  t.check(
+    out,
+    "a limit of 1023 is refused",
+    pgwire_init(st, q, EVERY, 1023u64, 0u64) == E_ARG,
+    0u64
+  )
+  t.check(
+    out,
+    "a limit over an Int32 is refused",
+    pgwire_init(st, q, EVERY, 0u64, 0x8000_0000u64) == E_ARG,
+    0u64
+  )
+  t.check(out, "a new connection", pgwire_init(
+    st,
+    q,
+    EVERY,
+    0u64,
+    0u64
+  ) == 0u64 && pgwire_error(st) == 0u64
+      && pgwire_pending(st) == 0u64 && pgwire_status(st) == 0u64, 0u64)
+  t.check(out, "no request before the first ReadyForQuery",
+    pgwire_track(st, q, b"S\x00\x00\x00\x04", 0u64, 5u64) == E_STATE, 0u64)
+
+  val sasl = b"R\x00\x00\x00\x2A\x00\x00\x00\x0ASCRAM-SHA-256-PLUS\x00SCRAM-SHA-256\x00\x00"
+  var r = feed(st, q, ev, cols, sasl)
+  t.check(out, "AuthenticationSASL", r == 43u64 && ev[EV_KIND] == MSG_AUTH && ev[EV_A] == AUTH_SASL
+      && ev[EV_B] == 9u64 && ev[EV_C] == 33u64, r)
+  var v: Array<U64, 2> = [0; 2]
+  val m1 = pgwire_string(sasl, ev[EV_B], ev[EV_B] + ev[EV_C], v)
+  val c1 = spanIs(sasl, v[0], v[1], b"SCRAM-SHA-256-PLUS")
+  val m2 = pgwire_string(sasl, m1, ev[EV_B] + ev[EV_C], v)
+  t.check(out, "its two mechanisms", c1 && spanIs(sasl, v[0], v[1], b"SCRAM-SHA-256")
+      && m2 == ev[EV_B] + ev[EV_C], m2)
+  r = feed(st, q, ev, cols, b"R\x00\x00\x00\x0D\x00\x00\x00\x0Br=abc")
+  t.check(out, "AuthenticationSASLContinue", r == 14u64 && ev[EV_A] == AUTH_SASL_CONTINUE
+      && ev[EV_B] == 9u64 && ev[EV_C] == 5u64, r)
+  r = feed(st, q, ev, cols, b"R\x00\x00\x00\x0B\x00\x00\x00\x0Cv=x")
+  t.check(out, "AuthenticationSASLFinal", r == 12u64 && ev[EV_A] == AUTH_SASL_FINAL
+      && ev[EV_B] == 9u64 && ev[EV_C] == 3u64, r)
+  r = feed(st, q, ev, cols, b"R\x00\x00\x00\x08\x00\x00\x00\x00")
+  t.check(out, "AuthenticationOk names the method that led to it", r == 9u64
+      && ev[EV_A] == AUTH_OK && ev[EV_B] == AUTH_SASL_FINAL, ev[EV_B])
+  r = feed(st, q, ev, cols, b"S\x00\x00\x00\x19server_version\x0017.12\x00")
+  t.check(out, "ParameterStatus", r == 26u64 && ev[EV_KIND] == MSG_PARAMETER && ev[EV_AT] == 5u64
+      && ev[EV_A] == 14u64 && ev[EV_B] == 20u64 && ev[EV_C] == 5u64, r)
+  r = feed(st, q, ev, cols, b"K\x00\x00\x00\x0C\x00\x00\x01\x02\xDE\xAD\xBE\xEF")
+  t.check(out, "BackendKeyData", r == 13u64 && ev[EV_KIND] == MSG_KEY && ev[EV_A] == 258u64
+      && ev[EV_B] == 9u64 && ev[EV_C] == 4u64, r)
+  r = feed(st, q, ev, cols, b"Z\x00\x00\x00\x05I")
+  t.check(out, "the first ReadyForQuery", r == 6u64 && ev[EV_KIND] == MSG_READY && ev[EV_A] == 73u64
+      && ev[EV_REQ] == 0u64 && pgwire_status(st) == 73u64, r)
+
+  t.check(
+    out,
+    "a ReadyForQuery before AuthenticationOk is refused",
+    early(b"Z\x00\x00\x00\x05I") == E_UNEXPECTED,
+    0u64
+  )
+  t.check(
+    out,
+    "a ParameterStatus before AuthenticationOk is refused",
+    early(b"S\x00\x00\x00\x07a\x00\x00") == E_UNEXPECTED,
+    0u64
+  )
+  t.check(out, "a SASL challenge nobody asked for is refused",
+    early(b"R\x00\x00\x00\x09\x00\x00\x00\x0Bx") == E_UNEXPECTED, 0u64)
+  t.check(
+    out,
+    "AuthenticationMD5Password",
+    early(b"R\x00\x00\x00\x0C\x00\x00\x00\x05salt") == 13u64,
+    0u64
+  )
+  t.check(
+    out,
+    "a salt of 3 bytes is refused",
+    early(b"R\x00\x00\x00\x0B\x00\x00\x00\x05sal") == E_MALFORMED,
+    0u64
+  )
+  t.check(
+    out,
+    "AuthenticationCleartextPassword",
+    early(b"R\x00\x00\x00\x08\x00\x00\x00\x03") == 9u64,
+    0u64
+  )
+  t.check(
+    out,
+    "an unknown authentication code is refused",
+    early(b"R\x00\x00\x00\x08\x00\x00\x00\x0D") == E_UNSUPPORTED,
+    0u64
+  )
+  t.check(out, "a mechanism list without its last zero byte is refused",
+    early(b"R\x00\x00\x00\x0C\x00\x00\x00\x0Aabc\x00") == E_MALFORMED, 0u64)
+  t.check(out, "bytes after the mechanism list are refused",
+    early(b"R\x00\x00\x00\x0C\x00\x00\x00\x0Aa\x00\x00x") == E_MALFORMED, 0u64)
+  t.check(out, "NegotiateProtocolVersion",
+    early(b"v\x00\x00\x00\x13\x00\x00\x00\x00\x00\x00\x00\x01_pq_.x\x00") == 20u64, 0u64)
+  t.check(out, "30001 bytes before authentication are refused at the header",
+    early(b"N\x00\x00\x75\x31") == E_SIZE, 0u64)
+  t.check(
+    out,
+    "30000 bytes before authentication are awaited",
+    early(b"N\x00\x00\x75\x30") == 0u64,
+    0u64
+  )
+  t.check(out, "the same limit holds there for an ErrorResponse and an Authentication message",
+    early(b"E\x00\x00\x75\x31") == E_SIZE && early(b"E\x00\x00\x75\x30") == 0u64
+      && early(b"R\x00\x00\x75\x31") == E_SIZE && early(b"v\x00\x00\x75\x31") == E_SIZE, 0u64)
+  t.check(out, "an ErrorResponse ends the start: E_ENDED after it", refusedStart(), 0u64)
+  t.check(out, "S, N, nothing, E, and bytes after S to SSLRequest",
+    pgwire_ssl_answer(b"S", 0u64, 1u64) == 1u64 && pgwire_ssl_answer(b"N", 0u64, 1u64) == 2u64
+      && pgwire_ssl_answer(b"", 0u64, 0u64) == 0u64 &&
+      pgwire_ssl_answer(b"E\x00\x00", 0u64, 3u64) == E_REFUSED
+      && pgwire_ssl_answer(b"SR", 0u64, 2u64) == E_UNEXPECTED &&
+      pgwire_ssl_answer(b"x", 0u64, 1u64) == E_UNEXPECTED
+      && pgwire_ssl_answer(b"S", 0u64, 2u64) == E_ARG, 0u64)
+}
+
+// The results of Authentication requests with the codes in `codes`, one byte each, on a new
+// connection that accepts `accept`: 0 when all are taken, or the first error.
+fun login(accept: U64, codes: &Bytes): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  if (pgwire_init(st, q, accept, 0u64, 0u64) != 0u64) { return 1u64 }
+  for (c in codes) {
+    var m = Bytes()
+    m.append(b"R\x00\x00\x00")
+    m.push(if (c == 5u8) { 12u8 } else if (c == 10u8) { 11u8 } else { 8u8 })
+    m.append(b"\x00\x00\x00")
+    m.push(c)
+    if (c == 5u8) { m.append(b"salt") }
+    if (c == 10u8) { m.append(b"M\x00\x00") }
+    val r = feed(st, q, ev, cols, m)
+    if (r >= PGWIRE_ERR) { return if (pgwire_error(st) == r) { r } else { 2u64 } }
+    if (r != m.len || ev[EV_KIND] != MSG_AUTH || ev[EV_A] != c.toU64()) { return 3u64 }
+  }
+  0u64
+}
+
+fun authentication(t: &mut Tally, out: &mut Out) {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  t.check(out, "no accepted authentication, or an unknown bit, is refused",
+    pgwire_init(st, q, 0u64, 0u64, 0u64) == E_ARG && pgwire_init(st, q, 64u64, 0u64, 0u64) == E_ARG
+      && pgwire_error(st) == E_STATE, 0u64)
+  // a method each: what the server sends, and the only bit that lets it in
+  val bits: Array<U64, 6> =
+    [ACCEPT_NONE, ACCEPT_PASSWORD, ACCEPT_MD5, ACCEPT_GSS, ACCEPT_SSPI, ACCEPT_SASL]
+  var bad = 0u64
+  for (i in 0u64 until 6u64) {
+    val say = if (i == 0u64) { x"00" } else if (i == 1u64) { x"0300" } else if (i == 2u64) {
+      x"0500"
+    } else if (i == 3u64) { x"070800" } else if (i == 4u64) { x"09080800" } else { x"0a0b0c00" }
+    if (login(bits[i], say) != 0u64) { bad = bad + 1u64 }
+    if (login(EVERY - bits[i], say) != E_AUTH) { bad = bad + 1u64 }
+  }
+  t.check(out, "six ways to log in, each let in by its own bit only", bad == 0u64, bad)
+  t.check(out, "AuthenticationOk at once is refused unless ACCEPT_NONE",
+    login(ACCEPT_SASL | ACCEPT_MD5, x"00") == E_AUTH, 0u64)
+  t.check(out, "a request for the password in clear is refused before anything is sent",
+    login(ACCEPT_SASL | ACCEPT_NONE, x"03") == E_AUTH, 0u64)
+  t.check(out, "AuthenticationOk in the middle of SASL is refused, whatever is accepted",
+    login(EVERY, x"0a00") == E_AUTH && login(EVERY, x"0a0b00") == E_AUTH, 0u64)
+  t.check(out, "AuthenticationOk says whether a GSS or SSPI token came from the server",
+    tokens(ACCEPT_GSS, x"0700") == AUTH_GSS && tokens(ACCEPT_SSPI, x"0900") == AUTH_SSPI
+      && tokens(ACCEPT_GSS, x"070800") == AUTH_GSS_CONTINUE
+      && tokens(ACCEPT_SSPI, x"09080800") == AUTH_GSS_CONTINUE, 0u64)
+  t.check(out, "authentication codes out of order are refused",
+    login(EVERY, x"0c") == E_UNEXPECTED && login(EVERY, x"0b") == E_UNEXPECTED
+      && login(EVERY, x"08") == E_UNEXPECTED && login(EVERY, x"030b") == E_UNEXPECTED
+      && login(EVERY, x"0a0c0b") == E_UNEXPECTED && login(EVERY, x"0a08") == E_UNEXPECTED
+      && login(EVERY, x"070b") == E_UNEXPECTED, 0u64)
+  t.check(out, "a second authentication request is refused",
+    login(EVERY, x"0a03") == E_UNEXPECTED && login(EVERY, x"0a0a") == E_UNEXPECTED
+      && login(EVERY, x"0a0b0c0a") == E_UNEXPECTED && login(EVERY, x"0305") == E_UNEXPECTED
+      && login(EVERY, x"0303") == E_UNEXPECTED && login(EVERY, x"0803") == E_UNEXPECTED, 0u64)
+  t.check(out, "an authentication request after AuthenticationOk is refused",
+    login(EVERY, x"0003") == E_UNEXPECTED && login(EVERY, x"0000") == E_UNEXPECTED, 0u64)
+}
+
+// Between AuthenticationOk and ReadyForQuery: a message `msg`, on a connection of its own whose
+// limit after AuthenticationOk is 40000.
+fun late(msg: &Bytes, ev: &mut Array<U64, 12>, over: &mut U64): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var cols: Array<U64, 8> = [0; 8]
+  if (pgwire_init(st, q, ACCEPT_NONE, 1024u64, 40000u64) != 0u64) { return 1u64 }
+  if (feed(st, q, ev, cols, b"R\x00\x00\x00\x08\x00\x00\x00\x00") != 9u64) { return 2u64 }
+  if (pgwire_wait(st) != WAIT_REPLY) { return 3u64 }
+  val r = feed(st, q, ev, cols, msg)
+  over = pgwire_error(st)
+  r
+}
+
+fun between(t: &mut Tally, out: &mut Out) {
+  var ev: Array<U64, 12> = [0; 12]
+  var over = 0u64
+  var r = late(b"N\x00\x00\x00\x1ESNOTICE\x00VNOTICE\x00C00000\x00M\x00\x00", ev, over)
+  t.check(out, "a NoticeResponse before the first ReadyForQuery",
+    r == 31u64 && ev[EV_KIND] == MSG_NOTICE && over == 0u64, r)
+  r = late(b"A\x00\x00\x00\x0C\x00\x00\x00\x09c\x00x\x00", ev, over)
+  t.check(out, "a NotificationResponse before the first ReadyForQuery",
+    r == 13u64 && ev[EV_KIND] == MSG_NOTIFY && ev[EV_REQ] == 0u64 && ev[EV_A] == 9u64
+      && over == 0u64, r)
+  r = late(b"E\x00\x00\x00\x1CSERROR\x00VERROR\x00C22012\x00M\x00\x00", ev, over)
+  t.check(out, "an ErrorResponse there ends the session, whatever its severity",
+    r == 29u64 && ev[EV_C] == 1u64 && ev[EV_STEP] == 0u64 && over == E_ENDED, r)
+  r = late(b"K\x00\x00\x00\x10\x00\x00\x00\x01abcdefgh", ev, over)
+  t.check(out, "a BackendKeyData with a key of 8 bytes is refused", r == E_MALFORMED, r)
+  t.check(out, "the early limit is for the time before AuthenticationOk only",
+    late(b"S\x00\x00\x9C\x40", ev, over) == 0u64 && late(b"S\x00\x00\x9C\x41", ev, over) == E_SIZE,
+    0u64)
+}
+
+// GSS and SSPI: AuthenticationOk right after the request is taken, for the engine cannot know
+// whether the caller is done; EV_B says that no token came from the server (7 or 9) or that one
+// did (8).
+fun tokens(accept: U64, codes: &Bytes): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  if (pgwire_init(st, q, accept, 0u64, 0u64) != 0u64) { return 1u64 }
+  for (c in codes) {
+    var m = Bytes()
+    m.append(b"R\x00\x00\x00\x08\x00\x00\x00")
+    m.push(c)
+    if (feed(st, q, ev, cols, m) != 9u64) { return 2u64 }
+  }
+  if (ev[EV_KIND] == MSG_AUTH && ev[EV_A] == AUTH_OK) { ev[EV_B] } else { 3u64 }
+}
+
+fun refusedStart(): Bool {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  val a = pgwire_init(st, q, EVERY, 0u64, 0u64)
+  val msg = b"E\x00\x00\x00\x1ESFATAL\x00VFATAL\x00C28000\x00Mno\x00\x00"
+  val r = feed(st, q, ev, cols, msg)
+  a == 0u64 && r == 31u64 && ev[EV_KIND] == MSG_ERROR && spanIs(msg, ev[EV_A], ev[EV_B], b"28000")
+    && ev[EV_C] == 1u64 && pgwire_error(st) == E_ENDED
+    && feed(st, q, ev, cols, b"R\x00\x00\x00\x08\x00\x00\x00\x00") == E_ENDED
+}
+
+// ---- replies --------------------------------------------------------------------------------
+
+fun replies(t: &mut Tally, out: &mut Out) {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  var o = [0u8; 128]
+  t.check(out, "ready", ready(st, q, ev, cols), 0u64)
+
+  // Parse, Describe the statement, Sync: request 1
+  val nof: Array<U16, 0> = []
+  val nty: Array<U32, 0> = []
+  var p = pgwire_put_parse(o, 0u64, b"s", b"SELECT 1", nty)
+  p = pgwire_put_describe(o, p, OF_STATEMENT, b"s")
+  p = pgwire_put_sync(o, p)
+  var r = pgwire_track(st, q, o, 0u64, p)
+  t.check(out, "the first request is number 1", r == 1u64 && pgwire_pending(st) == 1u64, r)
+  r = feed(st, q, ev, cols, b"1\x00\x00\x00\x04")
+  t.check(out, "ParseComplete", r == 5u64 && ev[EV_KIND] == MSG_PARSED && ev[EV_REQ] == 1u64
+      && ev[EV_DONE] == 0u64 && ev[EV_LEN] == 0u64, r)
+  val pd = b"t\x00\x00\x00\x0E\x00\x02\x00\x00\x00\x17\x00\x00\x00\x19"
+  r = feed(st, q, ev, cols, pd)
+  t.check(out, "ParameterDescription", r == 15u64 && ev[EV_KIND] == MSG_PARAMS && ev[EV_A] == 2u64
+      && pgwire_param_type(pd, ev[EV_AT], ev[EV_LEN], 0u64) == 23u64
+      && pgwire_param_type(pd, ev[EV_AT], ev[EV_LEN], 1u64) == 25u64
+      && pgwire_param_type(pd, ev[EV_AT], ev[EV_LEN], 2u64) == E_NULL, r)
+  // id: table 16384, column 1, int4 (23), 4 bytes, modifier -1, binary; t: no table, text (25), -1
+  val rd =
+    b"T\x00\x00\x00\x2F\x00\x02id\x00\x00\x00\x40\x00\x00\x01\x00\x00\x00\x17\x00\x04\xFF\xFF\xFF\xFF\x00\x01t\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x19\xFF\xFF\xFF\xFF\xFF\xFF\x00\x00"
+  r = feed(st, q, ev, cols, rd)
+  var f: Array<U64, 8> = [0; 8]
+  val end = ev[EV_AT] + ev[EV_LEN]
+  val f2 = pgwire_field(rd, ev[EV_AT] + 2u64, end, f)
+  t.check(out, "RowDescription", r == 48u64 && ev[EV_KIND] == MSG_FIELDS && ev[EV_A] == 2u64
+      && ev[EV_REQ] == 1u64 && spanIs(rd, f[FIELD_NAME], f[FIELD_NAME_LEN], b"id") &&
+      f[FIELD_TABLE] == 16384u64
+      && f[FIELD_COLUMN] == 1u64 && f[FIELD_TYPE] == 23u64 && f[FIELD_TYPE_LEN] == 4u64
+      && f[FIELD_TYPE_MOD] == 0xFFFF_FFFF_FFFF_FFFFu64 && f[FIELD_FORMAT] == 1u64, r)
+  val f3 = pgwire_field(rd, f2, end, f)
+  t.check(out, "its second field, and no third", spanIs(rd, f[FIELD_NAME], f[FIELD_NAME_LEN], b"t")
+      && f[FIELD_TYPE] == 25u64 && f[FIELD_TYPE_LEN] == 0xFFFF_FFFF_FFFF_FFFFu64 &&
+      f[FIELD_FORMAT] == 0u64
+      && f3 == end && pgwire_field(rd, f3, end, f) == E_MALFORMED, f3)
+  r = feed(st, q, ev, cols, b"Z\x00\x00\x00\x05T")
+  t.check(out, "ReadyForQuery ends request 1", r == 6u64 && ev[EV_REQ] == 1u64 && ev[EV_DONE] == 1u64
+      && ev[EV_C] == 0u64 && pgwire_pending(st) == 0u64 && pgwire_status(st) == 84u64, r)
+
+  // Bind, Execute, Sync: request 2
+  p = pgwire_put_bind(o, 0u64, b"", b"s", nof, b"", 0u64, nof)
+  p = pgwire_put_execute(o, p, b"", 0u64)
+  p = pgwire_put_sync(o, p)
+  r = pgwire_track(st, q, o, 0u64, p)
+  r = feed(st, q, ev, cols, b"2\x00\x00\x00\x04")
+  t.check(out, "BindComplete", ev[EV_KIND] == MSG_BOUND && ev[EV_REQ] == 2u64, r)
+  // int4 -2, NULL, "" and "abc", after 3 bytes of something else
+  val row =
+    b"xxxD\x00\x00\x00\x1D\x00\x04\x00\x00\x00\x04\xFF\xFF\xFF\xFE\xFF\xFF\xFF\xFF\x00\x00\x00\x00\x00\x00\x00\x03abc"
+  r = pgwire_next(st, q, row, 3u64, row.len, ev, cols)
+  t.check(out, "DataRow at an offset", r == 30u64 && ev[EV_KIND] == MSG_ROW && ev[EV_REQ] == 2u64
+      && ev[EV_DONE] == 0u64 && ev[EV_A] == 4u64 && ev[EV_AT] == 8u64 && ev[EV_LEN] == 25u64, r)
+  var i: Array<I64, 1> = [0; 1]
+  var txt = [0u8; 8]
+  t.check(out, "its columns: int4, NULL, empty, text", pgwire_int4(row, cols[0], cols[1], i) == 0u64
+      && i[0] == -2i64 && cols[3] == NULL_LEN && pgwire_int4(row, cols[2], cols[3], i) == E_NULL
+      && cols[5] == 0u64 && spanIs(row, cols[6], cols[7], b"abc")
+      && pgwire_text(row, cols[6], cols[7], txt) == 3u64 &&
+      spanIs(txt, 0u64, 3u64, b"abc"), cols[1])
+  t.check(out, "an int4 read as int2, int8, bool or float8 is E_WIDTH",
+    pgwire_int2(row, cols[0], cols[1], i) == E_WIDTH &&
+      pgwire_int8(row, cols[0], cols[1], i) == E_WIDTH
+      && pgwire_bool(row, cols[0], cols[1], i) == E_WIDTH && i[0] == -2i64, 0u64)
+  var two: Array<U64, 2> = [0; 2]
+  r = pgwire_next(st, q, row, 3u64, row.len, ev, two)
+  t.check(out, "a row wider than cols: the count is all, the spans what fits", ev[EV_A] == 4u64
+      && two[0] == cols[0] && two[1] == 4u64, r)
+  r = feed(st, q, ev, cols, b"C\x00\x00\x00\x0DSELECT 2\x00")
+  t.check(out, "CommandComplete", r == 14u64 && ev[EV_KIND] == MSG_COMPLETE && ev[EV_A] == 8u64
+      && ev[EV_DONE] == 0u64, r)
+  r = feed(st, q, ev, cols, b"Z\x00\x00\x00\x05I")
+  t.check(out, "request 2 is answered", ev[EV_REQ] == 2u64 && ev[EV_DONE] == 1u64, r)
+
+  // a notice, a notification and a parameter change between requests
+  r = feed(st, q, ev, cols, b"A\x00\x00\x00\x0E\x00\x00\x00\x07ch\x00hi\x00")
+  t.check(out, "NotificationResponse", r == 15u64 && ev[EV_KIND] == MSG_NOTIFY && ev[EV_REQ] == 0u64
+      && ev[EV_A] == 7u64 && ev[EV_B] == 12u64 && ev[EV_C] == 2u64, r)
+  val no = b"N\x00\x00\x00\x20SNOTICE\x00VNOTICE\x00C00000\x00Mhi\x00\x00"
+  r = feed(st, q, ev, cols, no)
+  var v: Array<U64, 2> = [0; 2]
+  t.check(out, "NoticeResponse and its fields", r == 33u64 && ev[EV_KIND] == MSG_NOTICE && ev[EV_C] == 0u64
+      && spanIs(no, ev[EV_A], ev[EV_B], b"00000")
+      && pgwire_error_field(no, ev[EV_AT], ev[EV_LEN], 77u64, v) == 0u64 &&
+      spanIs(no, v[0], v[1], b"hi")
+      && pgwire_error_field(no, ev[EV_AT], ev[EV_LEN], 72u64, v) == E_NULL, r)
+  t.check(out, "the connection is still good", pgwire_error(st) == 0u64, 0u64)
+}
+
+// ---- failures: which message, which request, what then --------------------------------------
+
+const EX: Bytes = b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00"
+const SYNC: Bytes = b"S\x00\x00\x00\x04"
+const FLUSH: Bytes = b"H\x00\x00\x00\x04"
+const BAD: Bytes = b"E\x00\x00\x00\x1CSERROR\x00VERROR\x00C22012\x00M\x00\x00"
+const FATAL: Bytes = b"E\x00\x00\x00\x1CSFATAL\x00VFATAL\x00C57P01\x00M\x00\x00"
+const DONE: Bytes = b"C\x00\x00\x00\x0DSELECT 1\x00"
+const IDLE: Bytes = b"Z\x00\x00\x00\x05I"
+
+// Does ev report message `step`, number `place`, of request r, whose group starts at `group`?
+fun failedAs(ev: &Array<U64, 12>, r: U64, done: U64, step: U64, place: U64, group: U64): Bool =
+  ev[EV_KIND] == MSG_ERROR && ev[EV_REQ] == r && ev[EV_DONE] == done && ev[EV_STEP] == step
+  && ev[EV_STEP_AT] == place && ev[EV_GROUP] == group
+
+// Do pending, queued and wait answer this?
+fun stands(st: &Array<U64, 24>, pending: U64, queued: U64, wait: U64): Bool =
+  pgwire_pending(st) == pending && pgwire_queued(st) == queued && pgwire_wait(st) == wait
+
+fun failures(t: &mut Tally, out: &mut Out) {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 8> = [0; 8]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  val nof: Array<U16, 0> = []
+  val nty: Array<U32, 0> = []
+  var o = [0u8; 128]
+  t.check(out, "a queue of 8", pgwire_init(st, q, ACCEPT_NONE, 0u64, 0u64) == 0u64
+      && pgwire_wait(st) == WAIT_REPLY
+      && pgwire_next(st, q, b"R\x00\x00\x00\x08\x00\x00\x00\x00", 0u64, 9u64, ev, cols) == 9u64
+      && pgwire_next(st, q, IDLE, 0u64, 6u64, ev, cols) == 6u64
+      && stands(st, 0u64, 0u64, WAIT_NOTHING), 0u64)
+
+  // request 1: Parse, Bind, Describe, Execute, Sync; the Describe fails, then the Sync too
+  var p = pgwire_put_parse(o, 0u64, b"", b"SELECT 1", nty)
+  p = pgwire_put_bind(o, p, b"", b"", nof, b"", 0u64, nof)
+  p = pgwire_put_describe(o, p, OF_PORTAL, b"")
+  p = pgwire_put_execute(o, p, b"", 0u64)
+  p = pgwire_put_sync(o, p)
+  var r = pgwire_track(st, q, o, 0u64, p)
+  t.check(out, "a request with a Sync: wait", r == 1u64 && stands(st, 1u64, 1u64, WAIT_REPLY), r)
+  r = pgwire_next(st, q, b"1\x00\x00\x00\x04", 0u64, 5u64, ev, cols)
+  r = pgwire_next(st, q, b"2\x00\x00\x00\x04", 0u64, 5u64, ev, cols)
+  r = pgwire_next(st, q, BAD, 0u64, BAD.len, ev, cols)
+  t.check(out, "the error is the Describe's, message 2 of request 1",
+    failedAs(ev, 1u64, 0u64, 68u64, 2u64, 1u64) && stands(st, 1u64, 1u64, WAIT_REPLY), r)
+  r = pgwire_next(st, q, BAD, 0u64, BAD.len, ev, cols)
+  t.check(out, "a second error is the Sync's, message 4",
+    failedAs(ev, 1u64, 0u64, 83u64, 4u64, 1u64), r)
+  r = pgwire_next(st, q, IDLE, 0u64, 6u64, ev, cols)
+  t.check(out, "its ReadyForQuery", ev[EV_DONE] == 1u64
+      && stands(st, 0u64, 0u64, WAIT_NOTHING), r)
+
+  // 2: Execute; 3: Execute, Execute; no Sync
+  r = pgwire_track(st, q, EX, 0u64, EX.len)
+  t.check(out, "a request without Sync or Flush: the server may hold its reply",
+    r == 2u64 && stands(st, 1u64, 1u64, WAIT_FLUSH), r)
+  r = pgwire_track(st, q, FLUSH, 0u64, 5u64)
+  t.check(out, "after a Flush: wait", r == 0u64 && stands(st, 1u64, 1u64, WAIT_REPLY), r)
+  p = pgwire_put_execute(o, 0u64, b"", 0u64)
+  p = pgwire_put_execute(o, p, b"", 0u64)
+  r = pgwire_track(st, q, o, 0u64, p)
+  t.check(out, "a later one behind the Flush changes nothing for the first",
+    r == 3u64 && stands(st, 2u64, 2u64, WAIT_REPLY), r)
+  r = pgwire_next(st, q, DONE, 0u64, DONE.len, ev, cols)
+  t.check(out, "but is held itself", ev[EV_REQ] == 2u64 && ev[EV_DONE] == 1u64
+      && stands(st, 1u64, 1u64, WAIT_FLUSH), r)
+  p = pgwire_put_flush(o, p)
+  r = pgwire_next(st, q, DONE, 0u64, DONE.len, ev, cols)
+  r = pgwire_next(st, q, BAD, 0u64, BAD.len, ev, cols)
+  t.check(out, "the second Execute of request 3 fails: the group began with request 2",
+    failedAs(ev, 3u64, 1u64, 69u64, 1u64, 2u64), r)
+  t.check(out, "request 3 is over, its word is not free, and nothing comes without a Sync",
+    stands(st, 0u64, 1u64, WAIT_SYNC), pgwire_wait(st))
+  r = pgwire_track(st, q, o, 0u64, p)
+  t.check(out, "a later request, Flush and all, will be discarded: still a Sync",
+    r == 4u64 && stands(st, 1u64, 2u64, WAIT_SYNC), r)
+  r = pgwire_track(st, q, SYNC, 0u64, 5u64)
+  t.check(out, "the Sync is there: wait", r == 5u64 && stands(st, 2u64, 3u64, WAIT_REPLY), r)
+
+  // the server ends the session instead: request 3 is over, so its last words are not about it
+  var st2: Array<U64, 24> = [0; 24]
+  st2.copyFrom(st)
+  var q2: Array<U64, 8> = [0; 8]
+  q2.copyFrom(q)
+  r = pgwire_next(st2, q2, FATAL, 0u64, FATAL.len, ev, cols)
+  t.check(out, "FATAL after an error names the next unanswered request",
+    failedAs(ev, 4u64, 0u64, 69u64, 0u64, 2u64) && ev[EV_C] == 1u64, ev[EV_REQ])
+  t.check(out, "a FATAL ends the session", pgwire_error(st2) == E_ENDED
+      && pgwire_wait(st2) == WAIT_NOTHING
+      && pgwire_next(st2, q2, IDLE, 0u64, 6u64, ev, cols) == E_ENDED
+      && pgwire_track(st2, q2, SYNC, 0u64, 5u64) == E_ENDED, 0u64)
+
+  r = pgwire_next(st, q, IDLE, 0u64, 6u64, ev, cols)
+  t.check(out, "ReadyForQuery is request 5's, with 4 skipped", ev[EV_REQ] == 5u64
+      && ev[EV_DONE] == 1u64 && ev[EV_B] == 4u64 && ev[EV_C] == 1u64
+      && stands(st, 0u64, 0u64, WAIT_NOTHING), r)
+
+  // with nothing left to answer, a FATAL names nobody
+  r = pgwire_track(st, q, EX, 0u64, EX.len)
+  r = pgwire_next(st, q, BAD, 0u64, BAD.len, ev, cols)
+  t.check(out, "the next group begins after the ReadyForQuery",
+    failedAs(ev, 6u64, 1u64, 69u64, 0u64, 6u64), ev[EV_GROUP])
+  r = pgwire_next(st, q, FATAL, 0u64, FATAL.len, ev, cols)
+  t.check(out, "FATAL when every request is over names none",
+    failedAs(ev, 0u64, 0u64, 0u64, 0u64, 0u64) && pgwire_error(st) == E_ENDED, ev[EV_REQ])
+}
+
+// A Flush that is not the last message of its request brings the replies before it only.
+fun flushes(t: &mut Tally, out: &mut Out) {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  var o = [0u8; 64]
+  t.check(out, "a connection for flushes", ready(st, q, ev, cols), 0u64)
+  // 1: Execute, Flush, Execute
+  var p = pgwire_put_execute(o, 0u64, b"", 0u64)
+  p = pgwire_put_flush(o, p)
+  p = pgwire_put_execute(o, p, b"", 0u64)
+  var r = pgwire_track(st, q, o, 0u64, p)
+  t.check(out, "Execute, Flush, Execute: the first reply comes",
+    r == 1u64 && pgwire_wait(st) == WAIT_REPLY, pgwire_wait(st))
+  r = feed(st, q, ev, cols, DONE)
+  t.check(out, "the second is held", ev[EV_DONE] == 0u64 && pgwire_wait(st) == WAIT_FLUSH,
+    pgwire_wait(st))
+  // 2: Flush, Execute
+  p = pgwire_put_flush(o, 0u64)
+  p = pgwire_put_execute(o, p, b"", 0u64)
+  r = pgwire_track(st, q, o, 0u64, p)
+  t.check(out, "until the next request begins with a Flush",
+    r == 2u64 && pgwire_wait(st) == WAIT_REPLY, pgwire_wait(st))
+  r = feed(st, q, ev, cols, DONE)
+  t.check(out, "which does nothing for that request",
+    ev[EV_REQ] == 1u64 && ev[EV_DONE] == 1u64 && pgwire_wait(st) == WAIT_FLUSH, pgwire_wait(st))
+  // 3: a request without a Flush behind it changes nothing; a Sync does
+  r = pgwire_track(st, q, EX, 0u64, EX.len)
+  t.check(out, "a later request without one changes nothing", r == 3u64
+      && pgwire_wait(st) == WAIT_FLUSH, pgwire_wait(st))
+  r = pgwire_track(st, q, SYNC, 0u64, SYNC.len)
+  t.check(out, "a Sync brings them all", r == 4u64 && pgwire_wait(st) == WAIT_REPLY,
+    pgwire_wait(st))
+}
+
+// EV_C of an ErrorResponse with severity fields `sv` as the reply to an Execute.
+fun severity(sv: &Bytes): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  var m = Bytes()
+  m.append(b"E\x00\x00\x00")
+  m.push((sv.len + 5u64).truncU8())
+  m.append(sv)
+  m.push(0u8)
+  if (!ready(st, q, ev, cols) || pgwire_track(st, q, EX, 0u64, EX.len) != 1u64) { return 9u64 }
+  if (feed(st, q, ev, cols, m) != m.len) { return 8u64 }
+  val gone = if (pgwire_error(st) == E_ENDED) { 1u64 } else { 0u64 }
+  if (gone == ev[EV_C]) { gone } else { 7u64 }
+}
+
+fun more(t: &mut Tally, out: &mut Out) {
+  t.check(out, "FATAL and PANIC end the session, ERROR does not",
+    severity(b"SFATAL\x00VFATAL\x00") == 1u64 && severity(b"SPANIC\x00VPANIC\x00") == 1u64
+      && severity(b"SERROR\x00VERROR\x00") == 0u64, 0u64)
+  t.check(out, "V, the severity that is never translated, is the one that counts",
+    severity(b"SSCHWERWIEGEND\x00VFATAL\x00") == 1u64 && severity(b"SFATAL\x00VERROR\x00") == 0u64
+      && severity(b"VPANIC\x00SPANIK\x00") == 1u64, 0u64)
+  t.check(out, "without V (before 9.6) it is S", severity(b"SFATAL\x00") == 1u64, 0u64)
+
+  // a rule that adds a SELECT: two RowDescriptions before one CommandComplete
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  var o = [0u8; 64]
+  val n = pgwire_put_query(o, 0u64, b"INSERT INTO v VALUES (1)")
+  t.check(out, "a Query", ready(st, q, ev, cols) && pgwire_track(st, q, o, 0u64, n) == 1u64, 0u64)
+  val fs =
+    b"T\x00\x00\x00\x1A\x00\x01n\x00\x00\x00\x00\x00\xFF\xFF\x00\x00\x00\x17\x00\x04\xFF\xFF\xFF\xFF\x00\x00"
+  val row = b"D\x00\x00\x00\x0B\x00\x01\x00\x00\x00\x011"
+  var bad = 0u64
+  for (i in 0u64 until 2u64) {
+    if (feed(st, q, ev, cols, fs) != 27u64 || ev[EV_REQ] != 1u64) { bad = bad + 1u64 }
+    if (feed(st, q, ev, cols, row) != 12u64 || ev[EV_REQ] != 1u64) { bad = bad + 1u64 }
+  }
+  if (feed(
+    st,
+    q,
+    ev,
+    cols,
+    DONE
+  ) != 14u64 || feed(st, q, ev, cols, IDLE) != 6u64) { bad = bad + 1u64 }
+  t.check(out, "two results before one CommandComplete, as a rule gives", bad == 0u64
+      && ev[EV_DONE] == 1u64 && pgwire_pending(st) == 0u64, bad)
+  var f: Array<U64, 8> = [0; 8]
+  val z = pgwire_field(fs, 7u64, 27u64, f)
+  t.check(out, "a system column has the number -1", z == 27u64
+      && f[FIELD_COLUMN] == 0xFFFF_FFFF_FFFF_FFFFu64, f[FIELD_COLUMN])
+
+  // what pgwire_track refuses besides
+  t.check(out, "track: a message after a Query",
+    pgwire_track(st, q, b"Q\x00\x00\x00\x05\x00S\x00\x00\x00\x04", 0u64, 11u64) == E_ARG, 0u64)
+  t.check(out, "track and next: a queue of another length than the state's",
+    pgwire_track(st, q.sub(0u64, 2u64), SYNC, 0u64, 5u64) == E_ARG
+      && pgwire_next(st, q.sub(0u64, 2u64), IDLE, 0u64, 6u64, ev, cols) == E_ARG
+      && pgwire_error(st) == 0u64 && pgwire_queued(st) == 0u64, 0u64)
+  var i: Array<I64, 1> = [0; 1]
+  bad = 0u64
+  for (v in 2u64 until 256u64) {
+    var b = [0u8; 1]
+    b[0] = v.truncU8()
+    if (pgwire_bool(b, 0u64, 1u64, i) != E_VALUE) { bad = bad + 1u64 }
+  }
+  t.check(out, "a bool of 2 to 255 is refused", bad == 0u64, bad)
+  var w: Array<U64, 1> = [0; 1]
+  t.check(out, "the bits of a NaN come through",
+    pgwire_float8_bits(x"fff4000000000001", 0u64, 8u64, w) == 0u64 &&
+      w[0] == 0xFFF4_0000_0000_0001u64
+      && pgwire_float4_bits(x"ffa00001", 0u64, 4u64, w) == 0u64 && w[0] == 0xFFA0_0001u64, w[0])
+}
+
+// ---- refusals -------------------------------------------------------------------------------
+
+fun refusals(t: &mut Tally, out: &mut Out) {
+  val ex = b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00"
+  val qy = b"Q\x00\x00\x00\x05\x00"
+  t.check(out, "a length field of 3", reply(ex, b"D\x00\x00\x00\x03") == E_SIZE, 0u64)
+  t.check(out, "a length field of -1", reply(ex, b"D\xFF\xFF\xFF\xFF") == E_SIZE, 0u64)
+  t.check(out, "a length over 1 GiB", reply(ex, b"D\x40\x00\x00\x01") == E_SIZE, 0u64)
+  t.check(
+    out,
+    "a row whose column runs past it",
+    reply(ex, b"D\x00\x00\x00\x0B\x00\x01\x00\x00\x00\x02a") == E_MALFORMED,
+    0u64
+  )
+  t.check(
+    out,
+    "a row with a column length of -2",
+    reply(ex, b"D\x00\x00\x00\x0A\x00\x01\xFF\xFF\xFF\xFE") == E_MALFORMED,
+    0u64
+  )
+  t.check(
+    out,
+    "a row with bytes after its columns",
+    reply(ex, b"D\x00\x00\x00\x0B\x00\x01\xFF\xFF\xFF\xFFx") == E_MALFORMED,
+    0u64
+  )
+  t.check(
+    out,
+    "a row with fewer columns than its count",
+    reply(ex, b"D\x00\x00\x00\x0A\x00\x02\xFF\xFF\xFF\xFF") == E_MALFORMED,
+    0u64
+  )
+  t.check(
+    out,
+    "a CommandComplete without its zero byte",
+    reply(ex, b"C\x00\x00\x00\x06ab") == E_MALFORMED,
+    0u64
+  )
+  t.check(
+    out,
+    "a CommandComplete with bytes after it",
+    reply(ex, b"C\x00\x00\x00\x07a\x00b") == E_MALFORMED,
+    0u64
+  )
+  t.check(
+    out,
+    "an error without its last zero byte",
+    reply(ex, b"E\x00\x00\x00\x07SE\x00") == E_MALFORMED,
+    0u64
+  )
+  t.check(
+    out,
+    "an error with bytes after its last zero byte",
+    reply(ex, b"E\x00\x00\x00\x09SE\x00\x00x") == E_MALFORMED,
+    0u64
+  )
+  t.check(
+    out,
+    "a RowDescription cut in a field",
+    reply(qy, b"T\x00\x00\x00\x09\x00\x01a\x00\x00") == E_MALFORMED,
+    0u64
+  )
+  t.check(
+    out,
+    "a ReadyForQuery with status x",
+    reply(qy, b"Z\x00\x00\x00\x05x") == E_MALFORMED,
+    0u64
+  )
+  t.check(out, "a ReadyForQuery of 6 bytes", reply(qy, b"Z\x00\x00\x00\x06II") == E_MALFORMED, 0u64)
+  t.check(
+    out,
+    "a BindComplete with a body",
+    reply(b"B\x00\x00\x00\x0C\x00\x00\x00\x00\x00\x00\x00\x00", b"2\x00\x00\x00\x05x") ==
+      E_MALFORMED,
+    0u64
+  )
+  t.check(
+    out,
+    "a row nobody asked for",
+    reply(b"", b"D\x00\x00\x00\x06\x00\x00") == E_UNEXPECTED,
+    0u64
+  )
+  t.check(
+    out,
+    "a ReadyForQuery nobody asked for",
+    reply(b"", b"Z\x00\x00\x00\x05I") == E_UNEXPECTED,
+    0u64
+  )
+  t.check(
+    out,
+    "a ReadyForQuery to an Execute",
+    reply(ex, b"Z\x00\x00\x00\x05I") == E_UNEXPECTED,
+    0u64
+  )
+  t.check(
+    out,
+    "a BindComplete to an Execute",
+    reply(ex, b"2\x00\x00\x00\x04") == E_UNEXPECTED,
+    0u64
+  )
+  t.check(
+    out,
+    "a RowDescription to an Execute",
+    reply(ex, b"T\x00\x00\x00\x06\x00\x00") == E_UNEXPECTED,
+    0u64
+  )
+  t.check(
+    out,
+    "a row to a Query before its RowDescription",
+    reply(qy, b"D\x00\x00\x00\x06\x00\x00") == E_UNEXPECTED,
+    0u64
+  )
+  t.check(
+    out,
+    "a message that does not fit is refused at its header",
+    reply(ex, b"T\x00\x01\x00\x00") == E_UNEXPECTED,
+    0u64
+  )
+  t.check(out, "an error that is not fatal with nothing in flight",
+    reply(b"", b"E\x00\x00\x00\x15SERROR\x00C42601\x00M\x00\x00") == E_UNEXPECTED, 0u64)
+  t.check(out, "a fatal one with nothing in flight is read",
+    reply(b"", b"E\x00\x00\x00\x15SFATAL\x00C57P01\x00M\x00\x00") == 22u64, 0u64)
+  t.check(out, "CopyInResponse", reply(ex, b"G\x00\x00\x00\x07\x00\x00\x00") == E_UNSUPPORTED, 0u64)
+  t.check(out, "an unknown type", reply(ex, b"!\x00\x00\x00\x04") == E_UNEXPECTED, 0u64)
+  t.check(out, "a PortalSuspended", reply(ex, b"s\x00\x00\x00\x04") == 5u64, 0u64)
+  t.check(out, "an EmptyQueryResponse", reply(ex, b"I\x00\x00\x00\x04") == 5u64, 0u64)
+  t.check(
+    out,
+    "a NoData to Describe",
+    reply(b"D\x00\x00\x00\x06P\x00", b"n\x00\x00\x00\x04") == 5u64,
+    0u64
+  )
+  t.check(
+    out,
+    "a CloseComplete",
+    reply(b"C\x00\x00\x00\x06P\x00", b"3\x00\x00\x00\x04") == 5u64,
+    0u64
+  )
+
+  // what pgwire_track refuses
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  val c = ready(st, q, ev, cols)
+  t.check(
+    out,
+    "track: half a message",
+    c && pgwire_track(st, q, b"S\x00\x00\x00", 0u64, 4u64) == E_ARG,
+    0u64
+  )
+  t.check(
+    out,
+    "track: a length past the end",
+    pgwire_track(st, q, b"S\x00\x00\x00\x05", 0u64, 5u64) == E_ARG,
+    0u64
+  )
+  t.check(out, "track: a message after Sync",
+    pgwire_track(st, q, b"S\x00\x00\x00\x04S\x00\x00\x00\x04", 0u64, 10u64) == E_ARG, 0u64)
+  t.check(
+    out,
+    "track: CopyData",
+    pgwire_track(st, q, b"d\x00\x00\x00\x04", 0u64, 5u64) == E_ARG,
+    0u64
+  )
+  t.check(out, "track: Flush alone is no request", pgwire_track(
+    st,
+    q,
+    b"H\x00\x00\x00\x04",
+    0u64,
+    5u64
+  ) == 0u64
+      && pgwire_pending(st) == 0u64, 0u64)
+  var many = Bytes()
+  for (i in 0u64 until 13u64) { many.append(b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00") }
+  t.check(out, "track: 13 steps are one too many", pgwire_track(st, q, many, 0u64, 130u64) == E_LONG
+      && pgwire_track(st, q, many, 0u64, 120u64) == 1u64, 0u64)
+  val s = b"S\x00\x00\x00\x04"
+  t.check(out, "track: a queue of 4 takes 3 requests without a Sync",
+    pgwire_track(st, q, ex, 0u64, 10u64) == 2u64 && pgwire_track(st, q, ex, 0u64, 10u64) == 3u64
+      && pgwire_track(st, q, ex, 0u64, 10u64) == E_FULL, 0u64)
+  t.check(out, "track: and a fourth with one, then is full", pgwire_track(
+    st,
+    q,
+    s,
+    0u64,
+    5u64
+  ) == 4u64
+      && pgwire_track(st, q, s, 0u64, 5u64) == E_FULL && pgwire_pending(st) == 4u64
+      && pgwire_error(st) == 0u64, 0u64)
+}
+
+// ---- values ---------------------------------------------------------------------------------
+
+fun values(t: &mut Tally, out: &mut Out) {
+  var i: Array<I64, 1> = [0; 1]
+  var f: Array<F32, 1> = [0.0f32]
+  var d: Array<F64, 1> = [0.0f64]
+  t.check(out, "int2 -32768 and 32767", pgwire_int2(
+    x"8000",
+    0u64,
+    2u64,
+    i
+  ) == 0u64 && i[0] == -32768i64
+      && pgwire_int2(x"7fff", 0u64, 2u64, i) == 0u64 && i[0] == 32767i64, 0u64)
+  t.check(out, "int4 -2147483648 and 2147483647", pgwire_int4(x"80000000", 0u64, 4u64, i) == 0u64
+      && i[0] == -2147483648i64 && pgwire_int4(x"7fffffff", 0u64, 4u64, i) == 0u64 &&
+      i[0] == 2147483647i64, 0u64)
+  t.check(out, "int8 -1 and 2^62", pgwire_int8(
+    x"ffffffffffffffff",
+    0u64,
+    8u64,
+    i
+  ) == 0u64 && i[0] == -1i64
+      && pgwire_int8(x"4000000000000000", 0u64, 8u64, i) == 0u64 &&
+      i[0] == 4611686018427387904i64, 0u64)
+  t.check(out, "bool", pgwire_bool(x"01", 0u64, 1u64, i) == 0u64 && i[0] == 1i64
+      && pgwire_bool(x"00", 0u64, 1u64, i) == 0u64 && i[0] == 0i64 &&
+      pgwire_bool(x"02", 0u64, 1u64, i) == E_VALUE, 0u64)
+  t.check(out, "float4 1.5 and float8 -0.25", pgwire_float4(
+    x"3fc00000",
+    0u64,
+    4u64,
+    f
+  ) == 0u64 && f[0] == 1.5f32
+      && pgwire_float8(x"bfd0000000000000", 0u64, 8u64, d) == 0u64 && d[0] == -0.25f64, 0u64)
+  t.check(out, "a span past the buffer is refused", pgwire_int4(x"00000001", 1u64, 4u64, i) == E_ARG
+      && pgwire_int4(x"00000001", 0xFFFF_FFFF_FFFF_FFFEu64, 4u64, i) == E_ARG, 0u64)
+  var o = [0u8; 2]
+  t.check(
+    out,
+    "text into a buffer too small",
+    pgwire_text(b"abc", 0u64, 3u64, o) == E_SPACE && o[0] == 0u8,
+    0u64
+  )
+}
+
+// ---- many rows ------------------------------------------------------------------------------
+
+// Rows of two columns: int4 7 and NULL (19 bytes); "" and "ab" (17); int4 -1 and int4 9 (23).
+const RA: Bytes = b"D\x00\x00\x00\x12\x00\x02\x00\x00\x00\x04\x00\x00\x00\x07\xFF\xFF\xFF\xFF"
+const RB: Bytes = b"D\x00\x00\x00\x10\x00\x02\x00\x00\x00\x00\x00\x00\x00\x02ab"
+const RC: Bytes =
+  b"D\x00\x00\x00\x16\x00\x02\x00\x00\x00\x04\xFF\xFF\xFF\xFF\x00\x00\x00\x04\x00\x00\x00\x09"
+const ROWS3: Array<U32, 12> = [11u32, 4u32, 19u32, 0xFFFF_FFFFu32, 30u32, 0u32, 34u32, 2u32, 47u32,
+  4u32, 55u32, 4u32]
+
+// A connection whose oldest request is an Execute and a Sync, so rows can come.
+fun executing(st: &mut Array<U64, 24>, q: &mut Array<U64, 4>, ev: &mut Array<U64, 12>,
+  cols: &mut Array<U64, 8>): Bool {
+  if (!ready(st, q, ev, cols)) { return false }
+  var o = [0u8; 32]
+  val e = pgwire_put_execute(o, 0u64, b"", 0u64)
+  val n = pgwire_put_sync(o, e)
+  pgwire_track(st, q, o, 0u64, n) == 1u64
+}
+
+fun marks(sp: &mut Slice<U32>) { for (i in 0u64 until sp.len) { sp[i] = 0xA5A5_A5A5u32 } }
+
+// Do the first words of sp read `want`, and all the others still hold the mark?
+fun spansAre(sp: &Slice<U32>, want: &Slice<U32>): Bool {
+  if (want.len > sp.len) { return false }
+  for (i in 0u64 until want.len) { if (sp[i] != want[i]) { return false } }
+  for (i in want.len until sp.len) { if (sp[i] != 0xA5A5_A5A5u32) { return false } }
+  true
+}
+
+fun sameWords(a: &Slice<U64>, b: &Slice<U64>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (a[i] != b[i]) { return false } }
+  true
+}
+
+// The example of README.md ("Many rows in one call"): the sum of the int4 columns of the rows of
+// two columns that pgwire_rows gave from `at`, and the number of NULLs. tot[0], tot[1].
+fun sumRows(st: &Array<U64, 24>, q: &Slice<U64>, buf: &Bytes, at: U64, ev: &mut Array<U64, 12>,
+  spans: &mut Slice<U32>, tot: &mut Array<I64, 2>) {
+  var sum = 0i64
+  var nulls = 0i64
+  var v: Array<I64, 1> = [0; 1]
+  val n = pgwire_rows(st, q, buf, at, buf.len, ev, spans, 2u64)
+  for (r in 0u64 until (if (n > 0u64) { ev[EV_B] } else { 0u64 })) {
+    for (c in 0u64 until 2u64) {
+      val k = 2u64 * (r * 2u64 + c)
+      if (spans[k + 1u64] == NULL_SPAN) {
+        nulls = nulls + 1i64
+      } else if (pgwire_int4(buf, at + spans[k].toU64(), spans[k + 1u64].toU64(), v) == 0u64) {
+        sum = sum + v[0]
+      }
+    }
+  }
+  tot[0u64] = sum
+  tot[1u64] = nulls
+}
+
+fun manyRows(t: &mut Tally, out: &mut Out) {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  var sp: Array<U32, 16> = [0u32; 16]
+  var buf = Bytes()
+  buf.append(RA)
+  buf.append(RB)
+  buf.append(RC)
+  buf.append(DONE)
+  t.check(out, "a request at an Execute", executing(st, q, ev, cols), 0u64)
+  marks(sp)
+  var r = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp, 2u64)
+  t.check(out, "three rows in one call: their bytes, the request, the width and the number",
+    r == 59u64 && ev[EV_KIND] == MSG_ROW && ev[EV_REQ] == 1u64 && ev[EV_DONE] == 0u64
+      && ev[EV_AT] == 0u64 && ev[EV_LEN] == 59u64 && ev[EV_A] == 2u64 && ev[EV_B] == 3u64
+      && ev[EV_C] == 0u64, r)
+  t.check(out, "their spans from `at`; NULL is 0xFFFFFFFF, an empty value 0, the rest untouched",
+    spansAre(sp, ROWS3), sp[2u64].toU64())
+  // the same connection read by three calls of pgwire_next
+  var st2: Array<U64, 24> = [0; 24]
+  var q2: Array<U64, 4> = [0; 4]
+  var ev2: Array<U64, 12> = [0; 12]
+  var cols2: Array<U64, 8> = [0; 8]
+  var good = executing(st2, q2, ev2, cols2)
+  var at = 0u64
+  for (i in 0u64 until 3u64) {
+    val n = pgwire_next(st2, q2, buf, at, buf.len, ev2, cols2)
+    good = good && n > 0u64 && n < PGWIRE_ERR && ev2[EV_KIND] == MSG_ROW && ev2[EV_REQ] == 1u64
+    at = at + n
+  }
+  t.check(out, "the state is that of three calls of pgwire_next", good && at == 59u64
+      && sameWords(st, st2) && sameWords(q, q2), at)
+  r = pgwire_next(st, q, buf, 59u64, buf.len, ev, cols)
+  t.check(out, "pgwire_next then reads the CommandComplete", r == 14u64 && ev[EV_KIND] == MSG_COMPLETE
+      && ev[EV_REQ] == 1u64 && ev[EV_DONE] == 0u64, r)
+
+  // at an offset, and a call that takes nothing leaves ev alone
+  var pre = Bytes()
+  pre.append(b"xyz")
+  pre.append(RA)
+  marks(sp)
+  ev.fill(0xEEu64)
+  var s = executing(st, q, ev, cols)
+  ev.fill(0xEEu64)
+  r = pgwire_rows(st, q, pre, 3u64, pre.len, ev, sp, 2u64)
+  val one: Array<U32, 4> = [11u32, 4u32, 19u32, 0xFFFF_FFFFu32]
+  t.check(out, "a row at an offset: spans from there, EV_AT is `at`", s && r == 19u64
+      && ev[EV_AT] == 3u64 && ev[EV_LEN] == 19u64 && ev[EV_B] == 1u64 && spansAre(sp, one), r)
+  ev.fill(0xEEu64)
+  r = pgwire_rows(st, q, pre, 0u64, pre.len, ev, sp, 2u64)
+  var kept = true
+  for (i in 0u64 until 12u64) { if (ev[i] != 0xEEu64) { kept = false } }
+  t.check(out, "no row, no event: 0 and ev as it was", r == 0u64 && kept, r)
+
+  // the README's example, with `at` above 0 and a NULL
+  var ex1 = Bytes()
+  ex1.append(b"xyz")
+  ex1.append(RA)
+  ex1.append(RC)
+  var tot: Array<I64, 2> = [0; 2]
+  s = executing(st, q, ev, cols)
+  sumRows(st, q, ex1, 3u64, ev, sp, tot)
+  t.check(out, "the example: 7 and -1 and 9 are summed from at 3, the NULL is counted", s && tot[0] == 15i64
+      && tot[1] == 1i64 && ev[EV_B] == 2u64, r)
+  var nv: Array<I64, 1> = [0; 1]
+  t.check(out, "a NULL's span is not NULL_LEN: an accessor given it says E_WIDTH, so test NULL_SPAN first",
+    pgwire_int4(ex1, 3u64 + 19u64, NULL_SPAN.toU64(), nv) == E_WIDTH &&
+      NULL_SPAN.toU64() != NULL_LEN, 0u64)
+
+  // width 0: no spans, the rows are counted
+  var w0 = Bytes()
+  for (i in 0u64 until 4u64) { w0.append(b"D\x00\x00\x00\x06\x00\x00") }
+  marks(sp)
+  s = executing(st, q, ev, cols)
+  r = pgwire_rows(st, q, w0, 0u64, w0.len, ev, sp, 0u64)
+  t.check(out, "width 0: four rows, spans untouched", s && r == 28u64 && ev[EV_B] == 4u64
+      && ev[EV_A] == 0u64 && spansAre(sp, sp.sub(0u64, 0u64)), r)
+  marks(sp)
+  s = executing(st, q, ev, cols)
+  w0.append(b"D\x00\x00\x00\x07\x00\x00\x00")
+  r = pgwire_rows(st, q, w0, 0u64, w0.len, ev, sp.sub(0u64, 0u64), 0u64)
+  t.check(out, "width 0 and no spans at all: the rows before a row with a byte left over", s
+      && r == 28u64 && ev[EV_B] == 4u64, r)
+  r = pgwire_next(st, q, w0, 28u64, w0.len, ev, cols)
+  t.check(out, "pgwire_next calls that one malformed and ends the connection", r == E_MALFORMED
+      && pgwire_error(st) == E_MALFORMED, r)
+
+  // room in spans: less than a row, one row and a word, two rows
+  s = executing(st, q, ev, cols)
+  marks(sp)
+  ev.fill(0xEEu64)
+  r = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp.sub(0u64, 3u64), 2u64)
+  t.check(out, "spans shorter than a row: 0, nothing written", s && r == 0u64 && ev[EV_KIND] == 0xEEu64
+      && spansAre(sp, sp.sub(0u64, 0u64)), r)
+  r = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp.sub(0u64, 5u64), 2u64)
+  t.check(out, "room for a row and a word: one row, the word behind it untouched", r == 19u64
+      && ev[EV_B] == 1u64 && spansAre(sp, one), r)
+  marks(sp)
+  r = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp.sub(0u64, 8u64), 2u64)
+  val two: Array<U32, 8> = [11u32, 4u32, 19u32, 0xFFFF_FFFFu32, 30u32, 0u32, 34u32, 2u32]
+  t.check(out, "room for two rows: two, and pgwire_next gives the third", r == 36u64
+      && ev[EV_B] == 2u64 && spansAre(sp, two)
+      && pgwire_next(st, q, buf, 36u64, buf.len, ev, cols) == 23u64 && ev[EV_KIND] == MSG_ROW, r)
+
+  // what stops it, and is left to pgwire_next
+  var bad = Bytes()
+  bad.append(RA)
+  bad.append(RB)
+  bad.append(b"D\x00\x00\x00\x17\x00\x02\x00\x00\x00\x04\xFF\xFF\xFF\xFF\x00\x00\x00\x04\x00\x00\x00\x09\x00")
+  s = executing(st, q, ev, cols)
+  marks(sp)
+  r = pgwire_rows(st, q, bad, 0u64, bad.len, ev, sp, 2u64)
+  val goodTwo: Array<U32, 8> = [11u32, 4u32, 19u32, 0xFFFF_FFFFu32, 30u32, 0u32, 34u32, 2u32]
+  t.check(out, "a row with a byte left over after good ones: the good ones, the rest of spans untouched",
+    s && r == 36u64 && ev[EV_B] == 2u64 && spansAre(sp, goodTwo) && pgwire_error(st) == 0u64, r)
+  r = pgwire_next(st, q, bad, 36u64, bad.len, ev, cols)
+  t.check(out, "and pgwire_next ends the connection with E_MALFORMED", r == E_MALFORMED
+      && pgwire_error(st) == E_MALFORMED, r)
+
+  var dup = Bytes()
+  dup.append(b"D\x00\x00\x00\x0E\x00\x02\x00\x00\x00\x04\x00\x00\x00\x07")
+  s = executing(st, q, ev, cols)
+  r = pgwire_rows(st, q, dup, 0u64, dup.len, ev, sp, 1u64)
+  t.check(out, "a row that says 2 columns, one of which fills it, is not a row of width 1", s
+      && r == 0u64 && pgwire_next(st, q, dup, 0u64, dup.len, ev, cols) == E_MALFORMED, r)
+
+  var narrow = Bytes()
+  narrow.append(RA)
+  narrow.append(b"D\x00\x00\x00\x0A\x00\x01\x00\x00\x00\x00")
+  s = executing(st, q, ev, cols)
+  marks(sp)
+  r = pgwire_rows(st, q, narrow, 0u64, narrow.len, ev, sp, 2u64)
+  t.check(out, "a row of another width: stops before it", s && r == 19u64 && ev[EV_B] == 1u64, r)
+  r = pgwire_next(st, q, narrow, 19u64, narrow.len, ev, cols)
+  t.check(out, "which pgwire_next gives, with its own count", r == 11u64 && ev[EV_KIND] == MSG_ROW
+      && ev[EV_A] == 1u64 && pgwire_error(st) == 0u64, r)
+
+  var fail = Bytes()
+  fail.append(RA)
+  fail.append(BAD)
+  s = executing(st, q, ev, cols)
+  r = pgwire_rows(st, q, fail, 0u64, fail.len, ev, sp, 2u64)
+  t.check(
+    out,
+    "an ErrorResponse after a row: stops before it",
+    s && r == 19u64 && ev[EV_B] == 1u64,
+    r
+  )
+  r = pgwire_next(st, q, fail, 19u64, fail.len, ev, cols)
+  t.check(out, "which pgwire_next gives, naming the request", r == 29u64 && ev[EV_KIND] == MSG_ERROR
+      && ev[EV_REQ] == 1u64 && ev[EV_C] == 0u64 && pgwire_error(st) == 0u64, r)
+
+  var cut = Bytes()
+  cut.append(RA)
+  cut.append(RB.sub(0u64, 10u64))
+  s = executing(st, q, ev, cols)
+  r = pgwire_rows(st, q, cut, 0u64, cut.len, ev, sp, 2u64)
+  t.check(out, "a row that is not all there: stops before it", s && r == 19u64, r)
+  r = pgwire_next(st, q, cut, 19u64, cut.len, ev, cols)
+  t.check(out, "which pgwire_next asks for 17 bytes of", r == 0u64 && ev[EV_KIND] == MSG_NONE
+      && ev[EV_A] == 17u64, r)
+  r = pgwire_rows(st, q, cut, 19u64, cut.len, ev, sp, 2u64)
+  t.check(out, "and with nothing before it the result is 0", r == 0u64, r)
+
+  var neg = Bytes()
+  neg.append(RA)
+  neg.append(b"D\x00\x00\x00\x0A\x00\x01\xFF\xFF\xFF\xFE")
+  s = executing(st, q, ev, cols)
+  r = pgwire_rows(st, q, neg, 0u64, neg.len, ev, sp.sub(0u64, 8u64), 2u64)
+  t.check(out, "a length of -2 is not NULL: stops before it", s && r == 19u64, r)
+  var neg1 = Bytes()
+  neg1.append(b"D\x00\x00\x00\x0A\x00\x01\xFF\xFF\xFF\xFE")
+  s = executing(st, q, ev, cols)
+  r = pgwire_rows(st, q, neg1, 0u64, neg1.len, ev, sp, 1u64)
+  t.check(out, "alone it gives 0 and pgwire_next calls it malformed", s && r == 0u64
+      && pgwire_next(st, q, neg1, 0u64, neg1.len, ev, cols) == E_MALFORMED, r)
+
+  // the wrong time: nothing is judged, the next call says what it is
+  s = ready(st, q, ev, cols)
+  r = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp, 2u64)
+  t.check(out, "no request in flight: 0", s && r == 0u64, r)
+  r = pgwire_next(st, q, buf, 0u64, buf.len, ev, cols)
+  t.check(out, "and pgwire_next calls the row unexpected", r == E_UNEXPECTED, r)
+
+  var o = [0u8; 32]
+  s = ready(st, q, ev, cols)
+  val qn = pgwire_put_query(o, 0u64, b"SELECT 1")
+  s = s && pgwire_track(st, q, o, 0u64, qn) == 1u64
+  r = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp, 2u64)
+  t.check(out, "a Query before its RowDescription: 0", s && r == 0u64, r)
+  r = feed(st, q, ev, cols,
+    b"T\x00\x00\x00\x1A\x00\x01n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x08\xFF\xFF\xFF\xFF\x00\x01")
+  r = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp, 2u64)
+  t.check(out, "after it the rows of the Query are taken", r == 59u64 && ev[EV_REQ] == 1u64
+      && ev[EV_B] == 3u64, r)
+
+  s = executing(st, q, ev, cols)
+  r = feed(st, q, ev, cols, BAD)
+  r = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp, 2u64)
+  t.check(out, "after an error, while the server skips to the Sync: 0", s && ev[EV_KIND] == MSG_ERROR
+      && r == 0u64, r)
+
+  s = pgwire_init(st, q, EVERY, 0u64, 0u64) == 0u64
+  r = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp, 2u64)
+  var r2 = feed(st, q, ev, cols, b"R\x00\x00\x00\x08\x00\x00\x00\x00")
+  var r3 = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp, 2u64)
+  t.check(out, "before AuthenticationOk and before the first ReadyForQuery: 0", s && r == 0u64
+      && r2 == 9u64 && r3 == 0u64, r3)
+  t.check(
+    out,
+    "where pgwire_next calls a row unexpected",
+    pgwire_next(st, q, buf, 0u64, buf.len, ev, cols) == E_UNEXPECTED,
+    0u64
+  )
+
+  s = executing(st, q, ev, cols)
+  r = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp.sub(0u64, 4u64), 0xFFFF_FFFF_FFFF_FFFFu64)
+  r2 = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp, 65536u64)
+  t.check(out, "a width no row has, 65536 or 2^64 - 1: 0", s && r == 0u64 && r2 == 0u64, r)
+
+  // an empty queue whose head stands on the word of a request that was skipped: an Execute
+  s = ready(st, q, ev, cols)
+  var ex = [0u8; 16]
+  val exn = pgwire_put_execute(ex, 0u64, b"", 0u64)
+  s = s && pgwire_track(st, q, ex, 0u64, exn) == 1u64 && pgwire_track(st, q, ex, 0u64, exn) == 2u64
+  s = s && pgwire_track(st, q, b"S\x00\x00\x00\x04", 0u64, 5u64) == 3u64
+  s = s && feed(st, q, ev, cols, BAD) == 29u64 && feed(st, q, ev, cols, IDLE) == 6u64
+  for (i in 0u64 until 2u64) {
+    s = s && pgwire_track(st, q, b"S\x00\x00\x00\x04", 0u64, 5u64) == 4u64 + i
+    s = s && feed(st, q, ev, cols, IDLE) == 6u64
+  }
+  r = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp, 2u64)
+  t.check(out, "nothing in flight, the head on the word of a skipped Execute: 0", s && pgwire_queued(st) == 0u64
+      && r == 0u64, r)
+  t.check(
+    out,
+    "where pgwire_next calls the row unexpected",
+    pgwire_next(st, q, buf, 0u64, buf.len, ev, cols) == E_UNEXPECTED,
+    0u64
+  )
+
+  // what the caller got wrong, and a connection that has ended
+  s = executing(st, q, ev, cols)
+  r = pgwire_rows(st, q, buf, 0u64, buf.len + 1u64, ev, sp, 2u64)
+  r2 = pgwire_rows(st, q, buf, 5u64, 4u64, ev, sp, 2u64)
+  t.check(out, "an end behind the bytes, an at behind the end: 0", s && r == 0u64 && r2 == 0u64, r)
+  r = pgwire_next(st, q, buf, 0u64, buf.len + 1u64, ev, cols)
+  t.check(
+    out,
+    "where pgwire_next says E_ARG and goes on",
+    r == E_ARG && pgwire_error(st) == 0u64,
+    r
+  )
+  r = pgwire_rows(st, q.sub(0u64, 2u64), buf, 0u64, buf.len, ev, sp, 2u64)
+  t.check(out, "a queue that is not the connection's: 0", r == 0u64, r)
+  r = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp, 2u64)
+  r2 = feed(st, q, ev, cols, FATAL)
+  r3 = pgwire_rows(st, q, buf, 0u64, buf.len, ev, sp, 2u64)
+  t.check(out, "a connection the server has ended: rows were taken before, now 0, and the error stays",
+    r == 59u64 && r2 == 29u64 && r3 == 0u64 && pgwire_error(st) == E_ENDED
+      && pgwire_next(st, q, buf, 0u64, buf.len, ev, cols) == E_ENDED, r3)
+  var z: Array<U64, 24> = [0; 24]
+  r = pgwire_rows(z, q, buf, 0u64, buf.len, ev, sp, 2u64)
+  t.check(out, "a state that is not a connection: 0", r == 0u64, r)
+
+  // a smaller limit: a row over it is pgwire_next's to refuse
+  var big = Bytes()
+  big.append(b"D\x00\x00\x00\x0E\x00\x01\x00\x00\x00\x04\x00\x00\x00\x07")
+  big.append(b"D\x00\x00\x04\x56\x00\x01\x00\x00\x04\x4C")
+  for (i in 0u64 until 1100u64) { big.push(0x61u8) }
+  s = pgwire_init(st, q, EVERY, 0u64, 1024u64) == 0u64
+  s = s && feed(st, q, ev, cols, b"R\x00\x00\x00\x08\x00\x00\x00\x00") == 9u64
+  s = s && feed(st, q, ev, cols, b"Z\x00\x00\x00\x05I") == 6u64
+  var o2 = [0u8; 32]
+  val e2 = pgwire_put_execute(o2, 0u64, b"", 0u64)
+  val n2 = pgwire_put_sync(o2, e2)
+  s = s && pgwire_track(st, q, o2, 0u64, n2) == 1u64
+  r = pgwire_rows(st, q, big, 0u64, big.len, ev, sp, 1u64)
+  t.check(out, "a row over the limit: the rows before it", s && r == 15u64 && ev[EV_B] == 1u64, r)
+  r = pgwire_next(st, q, big, 15u64, big.len, ev, cols)
+  t.check(out, "which pgwire_next refuses with E_SIZE", r == E_SIZE, r)
+  r = pgwire_rows(st, q, big, 15u64, big.len, ev, sp, 1u64)
+  t.check(out, "and every call after it gives 0", r == 0u64, r)
+}
+
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  var t = Tally(0u64, 0u64)
+  writers(t, out)
+  limits(t, out)
+  starting(t, out)
+  authentication(t, out)
+  between(t, out)
+  replies(t, out)
+  failures(t, out)
+  flushes(t, out)
+  more(t, out)
+  refusals(t, out)
+  values(t, out)
+  manyRows(t, out)
+  val l = "${t.pass} passed, ${t.fail} failed"
+  out.println(l.utf8)
+  if (t.fail > 0u64) { 1u8 } else { 0u8 }
+}

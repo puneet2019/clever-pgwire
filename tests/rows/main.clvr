@@ -1,0 +1,744 @@
+package rowstest
+
+// pgwire_rows against a loop on pgwire_next (docs/DESIGN.md "Many rows"). The loop is the
+// specification: it takes a DataRow of the width asked for while one call of pgwire_next on a
+// copy of the connection says so, then reads it for real, and stops before the first message
+// that is anything else. For random connections (a request at a step that takes rows or not, a
+// queue with more requests behind, before the first ReadyForQuery, after an error, not a
+// connection at all, a smaller limit), random streams (rows of the width, of another width,
+// rows with a wrong length, count or column, other messages, bytes changed), every end of the
+// bytes received, widths 0, 1 and many, and spans of every length, both give the same result,
+// the same state, the event the documentation says, the spans of pgwire_next, spans untouched
+// behind the last row, and the same answer from the pgwire_next that follows. Then whole
+// conversations are read with rows first and with pgwire_next alone, in random pieces, and
+// must give the same events, rows and state.
+// `rowstest [ROUNDS [SEED]]`; exits 1 if any check fails.
+import pgwire.*
+
+const QCAP: U64 = 8u64
+const SPANS: U64 = 4096u64
+const SENT: U64 = 0xE0E0_E0E0_E0E0_E0E0u64         // what a word nobody wrote holds
+
+fun rand(s: &mut U64): U64 {                       // SplitMix64
+  s = s +% 0x9E37_79B9_7F4A_7C15u64
+  var z = s
+  z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9u64
+  z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EBu64
+  z ^ (z >> 31)
+}
+
+fun below(s: &mut U64, n: U64): U64 = rand(s) % n
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { x = x *% 10u64 +% (c -% 48u8).toU64() }
+  x
+}
+
+fun least(a: U64, b: U64): U64 = if (a < b) { a } else { b }
+
+fun same(a: &Slice<U64>, b: &Slice<U64>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (a[i] != b[i]) { return false } }
+  true
+}
+
+// ---- the server's bytes ---------------------------------------------------------------------
+
+// One column: NULL, empty, an int4, an int8, or text of some length.
+fun column(b: &mut Buf<U8>, s: &mut U64) {
+  val k = below(s, 10u64)
+  if (k < 2u64) {
+    b.pushBe32(0xFFFF_FFFFu32)
+  } else if (k < 3u64) {
+    b.pushBe32(0u32)
+  } else if (k < 5u64) {
+    b.pushBe32(4u32)
+    b.pushBe32(rand(s).truncU32())
+  } else if (k < 6u64) {
+    b.pushBe32(8u32)
+    b.pushBe64(rand(s))
+  } else {
+    val n = if (below(s, 40u64) == 0u64) { 1100u64 } else { below(s, 24u64) }
+    b.pushBe32(n.truncU32())
+    for (i in 0u64 until n) { b.push(rand(s).truncU8()) }
+  }
+}
+
+// A good DataRow of w columns.
+fun goodRow(b: &mut Buf<U8>, s: &mut U64, w: U64) {
+  val start = b.len
+  b.push(68u8)
+  b.pushBe32(0u32)
+  b.pushBe16(w.truncU16())
+  for (c in 0u64 until w) { column(b, s) }
+  val n = b.len - start - 1u64
+  b.storeBe32(start + 1u64, n.truncU32())
+}
+
+// The row that starts at `start`, made wrong in one of eight ways.
+fun damage(b: &mut Buf<U8>, start: U64, kind: U64, s: &mut U64) {
+  val n = b.loadBe32(start + 1u64).toU64()
+  val cnt = b.loadBe16(start + 5u64).toU64()
+  if (kind == 0u64) {
+    b.storeBe32(start + 1u64, (n + 1u64).truncU32())            // one byte more than it has
+  } else if (kind == 1u64) {
+    b.storeBe32(start + 1u64, (n - 1u64).truncU32())            // one byte less
+  } else if (kind == 2u64) {
+    b.storeBe16(start + 5u64, (cnt + 1u64).truncU16())          // a column more than it has
+  } else if (kind == 3u64) {
+    if (cnt > 0u64) { b.storeBe16(start + 5u64, (cnt - 1u64).truncU16()) }   // a column fewer
+  } else if (kind == 4u64) {
+    b.storeBe32(start + 1u64, (4u64 + below(s, 2u64)).truncU32())   // a length below 6
+  } else if (kind == 5u64) {
+    b.push(rand(s).truncU8())                                    // a byte after the last column
+    b.storeBe32(start + 1u64, (n + 1u64).truncU32())
+  } else if (kind == 6u64) {
+    if (b.len > start + 7u64) {                                  // the last column cut short
+      b.truncate(b.len - 1u64)
+      b.storeBe32(start + 1u64, (n - 1u64).truncU32())
+    }
+  } else {
+    if (cnt > 0u64 && b.len >= start + 11u64) {                  // a length of -2
+      b.storeBe32(start + 7u64, 0xFFFF_FFFEu32)
+    }
+  }
+}
+
+// A message that is no DataRow.
+fun other(b: &mut Buf<U8>, s: &mut U64) {
+  val k = below(s, 10u64)
+  if (k == 0u64) {
+    b.append(b"C\x00\x00\x00\x0DSELECT 1\x00")
+  } else if (k == 1u64) {
+    b.append(b"Z\x00\x00\x00\x05I")
+  } else if (k == 2u64) {
+    b.append(b"E\x00\x00\x00\x1CSERROR\x00VERROR\x00C22012\x00M\x00\x00")
+  } else if (k == 3u64) {
+    b.append(b"N\x00\x00\x00\x1ESNOTICE\x00VNOTICE\x00C00000\x00M\x00\x00")
+  } else if (k == 4u64) {
+    b.append(b"T\x00\x00\x00\x1A\x00\x01n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x08\xFF\xFF\xFF\xFF\x00\x01")
+  } else if (k == 5u64) {
+    b.append(b"S\x00\x00\x00\x0BTimeZ\x00\x00")
+  } else if (k == 6u64) {
+    b.append(b"I\x00\x00\x00\x04")
+  } else if (k == 7u64) {
+    b.append(b"1\x00\x00\x00\x04")
+  } else if (k == 8u64) {
+    b.append(b"G\x00\x00\x00\x04")
+  } else {
+    b.append(b"X\x00\x00\x00\x04")
+  }
+}
+
+// Changes up to three bytes of b.
+fun hostile(b: &mut Buf<U8>, s: &mut U64) {
+  val hits = below(s, 3u64) + 1u64
+  for (h in 0u64 until hits) {
+    val k = below(s, b.len)
+    val how = below(s, 3u64)
+    b[k] = if (how == 0u64) { rand(s).truncU8() } else if (how == 1u64) {
+      b[k] ^ (1u8 << below(s, 8u64).truncU8())
+    } else { 0u8 }
+  }
+}
+
+// Up to a few random bytes, then messages that mostly are rows of w columns. The offset where
+// the messages start.
+fun stream(b: &mut Buf<U8>, s: &mut U64, w: U64): U64 {
+  val pre = if (below(s, 3u64) == 0u64) { below(s, 7u64) } else { 0u64 }
+  for (i in 0u64 until pre) { b.push(rand(s).truncU8()) }
+  // now and then hundreds of good rows, for a call that takes more than 255
+  val bulk = w <= 3u64 && below(s, 50u64) == 0u64
+  val items = if (bulk) { 260u64 + below(
+    s,
+    300u64
+  ) } else if (w >= 40u64) { below(s, 3u64) + 1u64 } else { below(s, 9u64) + 1u64 }
+  for (i in 0u64 until items) {
+    val k = if (bulk) { 0u64 } else { below(s, 20u64) }
+    if (k < 11u64) {
+      goodRow(b, s, w)
+    } else if (k < 13u64) {
+      val ow = (w + 1u64 + below(s, 3u64)) % 12u64
+      goodRow(b, s, ow)
+    } else if (k < 16u64) {
+      val start = b.len
+      goodRow(b, s, w)
+      val dk = below(s, 8u64)
+      damage(b, start, dk, s)
+    } else {
+      other(b, s)
+    }
+  }
+  if (below(s, 4u64) == 0u64) { hostile(b, s) }
+  pre
+}
+
+// ---- connections ----------------------------------------------------------------------------
+
+// A connection in scenario sc: 0 to 5 a request at the step of Execute, 6 to 8 a Query after its
+// RowDescription, 9 a Query before it, 10 nothing asked, 11 after an error that the server
+// skips to the Sync of, 12 before the first ReadyForQuery, 13 before AuthenticationOk, 14 ended
+// by the server, 15 not a connection at all, 16 nothing asked and the head on the word of a skipped Execute. 0, or the number of the step that failed.
+fun setup(sc: U64, s: &mut U64, limit: U64, st: &mut Array<U64, 24>, q: &mut Array<U64, 8>,
+  ev: &mut Array<U64, 12>, cols: &mut Array<U64, 640>): U64 {
+  if (pgwire_init(st, q, 63u64, 0u64, limit) != 0u64) { return 1u64 }
+  if (sc == 13u64) { return 0u64 }
+  val a = b"R\x00\x00\x00\x08\x00\x00\x00\x00"
+  if (pgwire_next(st, q, a, 0u64, a.len, ev, cols) != 9u64) { return 2u64 }
+  if (sc == 12u64) { return 0u64 }
+  val z = b"Z\x00\x00\x00\x05I"
+  if (pgwire_next(st, q, z, 0u64, z.len, ev, cols) != 6u64) { return 3u64 }
+  if (sc == 10u64) { return 0u64 }
+  if (sc == 14u64) {
+    if (below(s, 2u64) == 0u64) {
+      val r = pgwire_next(st, q, z, 0u64, z.len, ev, cols)
+      return if (r >= PGWIRE_ERR) { 0u64 } else { 4u64 }
+    }
+    val f = b"E\x00\x00\x00\x1CSFATAL\x00VFATAL\x00C57P01\x00M\x00\x00"
+    val r = pgwire_next(st, q, f, 0u64, f.len, ev, cols)
+    return if (r == f.len && pgwire_error(st) == E_ENDED) { 0u64 } else { 5u64 }
+  }
+  if (sc == 15u64) {
+    st.fill(0u64)
+    return 0u64
+  }
+  if (sc == 16u64) { return gone(st, q, ev, cols) }
+  var o = [0u8; 128]
+  val nof: Array<U16, 0> = []
+  val one: Array<U16, 1> = [1u16]
+  var n = 0u64
+  var feed = 0u64                                  // 1: BindComplete, 2: RowDescription
+  if (sc == 11u64) {
+    val e = pgwire_put_execute(o, 0u64, b"", 0u64)
+    n = pgwire_put_sync(o, e)
+  } else if (sc < 6u64) {
+    val v = below(s, 3u64)
+    if (v == 0u64) {
+      val e = pgwire_put_execute(o, 0u64, b"", 0u64)
+      n = pgwire_put_sync(o, e)
+    } else if (v == 1u64) {
+      n = pgwire_put_execute(o, 0u64, b"", 0u64)
+    } else {
+      val bd = pgwire_put_bind(o, 0u64, b"", b"s", nof, b"", 0u64, one)
+      val e = pgwire_put_execute(o, bd, b"", 0u64)
+      n = pgwire_put_sync(o, e)
+      feed = 1u64
+    }
+  } else {
+    n = pgwire_put_query(o, 0u64, b"SELECT 1")
+    if (sc < 9u64) { feed = 2u64 }
+  }
+  if (n >= PGWIRE_ERR || pgwire_track(st, q, o, 0u64, n) != 1u64) { return 6u64 }
+  if (feed == 1u64) {
+    val m = b"2\x00\x00\x00\x04"
+    if (pgwire_next(st, q, m, 0u64, m.len, ev, cols) != 5u64) { return 7u64 }
+  }
+  if (feed == 2u64) {
+    val m =
+      b"T\x00\x00\x00\x1A\x00\x01n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x08\xFF\xFF\xFF\xFF\x00\x01"
+    if (pgwire_next(st, q, m, 0u64, m.len, ev, cols) != m.len) { return 8u64 }
+  }
+  if (sc == 11u64) {
+    val m = b"E\x00\x00\x00\x1CSERROR\x00VERROR\x00C22012\x00M\x00\x00"
+    if (pgwire_next(st, q, m, 0u64, m.len, ev, cols) != m.len) { return 9u64 }
+  }
+  // more requests behind the first
+  val more = below(s, 3u64)
+  for (i in 0u64 until more) {
+    val m = pgwire_put_sync(o, 0u64)
+    if (pgwire_track(st, q, o, 0u64, m) != 2u64 + i) { return 10u64 }
+  }
+  0u64
+}
+
+// An empty queue whose head stands on the word of a request the server skipped: that word still
+// says Execute. 0, or the number of the step that failed.
+fun gone(st: &mut Array<U64, 24>, q: &mut Array<U64, 8>, ev: &mut Array<U64, 12>,
+  cols: &mut Array<U64, 640>): U64 {
+  var o = [0u8; 32]
+  val n = pgwire_put_execute(o, 0u64, b"", 0u64)
+  val sync = b"S\x00\x00\x00\x04"
+  val bad = b"E\x00\x00\x00\x1CSERROR\x00VERROR\x00C22012\x00M\x00\x00"
+  val z = b"Z\x00\x00\x00\x05I"
+  if (pgwire_track(
+    st,
+    q,
+    o,
+    0u64,
+    n
+  ) != 1u64 || pgwire_track(st, q, o, 0u64, n) != 2u64) { return 20u64 }
+  if (pgwire_track(st, q, sync, 0u64, 5u64) != 3u64) { return 21u64 }
+  if (pgwire_next(st, q, bad, 0u64, bad.len, ev, cols) != bad.len) { return 22u64 }
+  if (pgwire_next(st, q, z, 0u64, z.len, ev, cols) != 6u64) { return 23u64 }
+  // the queue goes round to the place of request 2: eight words, so requests 4 to 9
+  for (i in 0u64 until 6u64) {
+    if (pgwire_track(st, q, sync, 0u64, 5u64) != 4u64 + i) { return 24u64 }
+    if (pgwire_next(st, q, z, 0u64, z.len, ev, cols) != 6u64) { return 25u64 }
+  }
+  if (pgwire_queued(st) != 0u64) { return 26u64 }
+  0u64
+}
+
+// ---- the loop on pgwire_next ----------------------------------------------------------------
+
+// What a loop on pgwire_next takes: the DataRows of `width` columns from `at`, at most `most`
+// and none that ends 2^32 or more bytes from `at`, each found by a call on a copy (stP, qP, evP,
+// colsP) of the connection and then read for real. st, q, ev and cols are the real one. The
+// spans, absolute, go to sp, row after row. The bytes taken; cnt[0] the rows, cnt[1] 1 when it
+// stopped for `most`, cnt[2] 1 when a row read for real was not the one the copy gave.
+partial fun refRows(st: &mut Array<U64, 24>, q: &mut Array<U64, 8>, b: &Bytes, at: U64, end: U64,
+  ev: &mut Array<U64, 12>, cols: &mut Array<U64, 640>, stP: &mut Array<U64, 24>,
+  qP: &mut Array<U64, 8>, evP: &mut Array<U64, 12>, colsP: &mut Array<U64, 640>, width: U64,
+  most: U64, sp: &mut Slice<U64>, cnt: &mut Array<U64, 3>): U64 {
+  var p = at
+  var n = 0u64
+  cnt[2u64] = 0u64
+  var more = true
+  while (more && n < most) {
+    stP.copyFrom(st)
+    qP.copyFrom(q)
+    val r = pgwire_next(stP, qP, b, p, end, evP, colsP)
+    if (r == 0u64 || r >= PGWIRE_ERR || evP[EV_KIND] != MSG_ROW || evP[EV_A] != width
+        || p + r - at > 0xFFFF_FFFFu64) {
+      more = false
+    } else {
+      val r2 = pgwire_next(st, q, b, p, end, ev, cols)
+      if (r2 != r) { cnt[2u64] = 1u64 }
+      for (c in 0u64 until width * 2u64) {
+        val i = n * 2u64 * width + c
+        if (i < sp.len) { sp[i] = cols[c] }
+      }
+      p = p + r
+      n = n + 1u64
+    }
+  }
+  cnt[0u64] = n
+  cnt[1u64] = if (more) { 1u64 } else { 0u64 }
+  p - at
+}
+
+// ---- one call, every end --------------------------------------------------------------------
+
+// A word of spans nobody wrote.
+fun mark(i: U64): U32 = (0xA5A5_0000u64 + i).truncU32()
+
+// One random connection, one stream, every end of it, spans of any length. 0, or the number of
+// the check that failed (the round is told by main).
+partial fun callRound(s: &mut U64, stats: &mut Array<U64, 15>): U64 {
+  val sc = below(s, 17u64)
+  val limit = if (below(s, 8u64) == 0u64) { 1024u64 } else { 0u64 }
+  val wk = below(s, 40u64)
+  val w =
+    if (wk < 3u64) { 0u64 } else if (wk < 12u64) { 1u64 } else if (wk < 20u64) { 2u64 } else if (wk < 26u64) { 3u64 } else if (wk < 32u64) { 5u64 } else if (wk < 37u64) { 9u64 } else if (wk < 39u64) { 40u64 } else { 300u64 }
+  var st0: Array<U64, 24> = [0; 24]
+  var q0: Array<U64, 8> = [0; 8]
+  var ev0: Array<U64, 12> = [0; 12]
+  var colsS: Array<U64, 640> = [0; 640]
+  val z = setup(sc, s, limit, st0, q0, ev0, colsS)
+  if (z != 0u64) { return 100u64 + z }
+  var buf = Bytes()
+  val at0 = stream(buf, s, w)
+  val len = buf.len
+  // the width the caller asks for: mostly the right one
+  val dk = below(s, 20u64)
+  val dw =
+    if (dk < 14u64) { w } else if (dk < 16u64) { w + 1u64 } else if (dk == 16u64) { 0u64 } else if (dk == 17u64) { 40u64 } else if (dk == 18u64) { 70000u64 } else { below(
+      s,
+      12u64
+    ) }
+  // the plan: pairs (at, end)
+  var plan = Buf<U64>()
+  val step = len / 200u64 + 1u64
+  var e = at0
+  var more = true
+  while (more) {
+    plan.push(at0)
+    plan.push(e)
+    if (e >= len) { more = false } else { e = least(len, e + 1u64 + below(s, step)) }
+  }
+  plan.push(at0)
+  plan.push(len + 1u64 + below(s, 3u64))            // beyond the bytes
+  plan.push(least(len, at0 + 1u64))
+  plan.push(at0)                                    // at behind end
+  for (i in 0u64 until 6u64) {
+    val a = below(s, len + 1u64)
+    plan.push(a)
+    plan.push(a + below(s, len + 1u64 - a))
+  }
+  var stA: Array<U64, 24> = [0; 24]
+  var qA: Array<U64, 8> = [0; 8]
+  var evA: Array<U64, 12> = [0; 12]
+  var colsA: Array<U64, 640> = [0; 640]
+  var stB: Array<U64, 24> = [0; 24]
+  var qB: Array<U64, 8> = [0; 8]
+  var evB: Array<U64, 12> = [0; 12]
+  var colsB: Array<U64, 640> = [0; 640]
+  var stP: Array<U64, 24> = [0; 24]
+  var qP: Array<U64, 8> = [0; 8]
+  var evP: Array<U64, 12> = [0; 12]
+  var colsP: Array<U64, 640> = [0; 640]
+  var spans: Array<U32, 4096> = [0u32; 4096]
+  var sp: Array<U64, 4096> = [0; 4096]
+  var cnt: Array<U64, 3> = [0; 3]
+  for (pi in 0u64 until plan.len / 2u64) {
+    val at = plan[2u64 * pi]
+    val end = plan[2u64 * pi + 1u64]
+    stA.copyFrom(st0)
+    qA.copyFrom(q0)
+    stB.copyFrom(st0)
+    qB.copyFrom(q0)
+    evA.fill(SENT)
+    evB.fill(SENT)
+    for (i in 0u64 until SPANS) { spans[i] = mark(i) }
+    // the length of spans: none, one word, a row less, a row, a row and a word, many rows
+    val lk = below(s, 10u64)
+    val l = if (lk == 0u64) { 0u64 } else if (lk == 1u64) { 1u64 } else if (lk == 2u64) {
+      if (dw > 0u64 && dw < 2000u64) { 2u64 * dw - 1u64 } else { 3u64 }
+    } else if (lk == 3u64) {
+      if (dw < 2000u64) { 2u64 * dw } else { 5u64 }
+    } else if (lk == 4u64) {
+      if (dw < 1000u64) { 2u64 * dw + 1u64 } else { 7u64 }
+    } else if (lk == 5u64) {
+      if (dw < 500u64) { 4u64 * dw } else { 64u64 }
+    } else if (lk == 6u64) {
+      if (dw < 300u64) { 6u64 * dw + 1u64 } else { 128u64 }
+    } else if (lk == 7u64) {
+      SPANS
+    } else if (dw > 0u64 && dw < 300u64) {
+      // some rows and then part of the next: one word, a column's span, up to a word short of it
+      2u64 * dw * (1u64 + below(s, 3u64)) + 1u64 + below(s, 2u64 * dw - 1u64)
+    } else {
+      SPANS
+    }
+    val most = if (dw == 0u64) { 0xFFFF_FFFFu64 } else { l / (2u64 * dw) }
+    val gate = below(s, 40u64) == 0u64
+    val qlen = if (gate) { QCAP - 1u64 } else { QCAP }
+    val nA = pgwire_rows(stA, qA.sub(0u64, qlen), buf, at, end, evA, spans.sub(0u64, l), dw)
+    stats[0u64] = stats[0u64] + 1u64
+    if (gate) {
+      if (nA != 0u64 || !same(stA, st0) || !same(qA, q0)) { return 1u64 }
+      for (i in 0u64 until 12u64) { if (evA[i] != SENT) { return 2u64 } }
+    } else {
+      val nB = refRows(stB, qB, buf, at, end, evB, colsB, stP, qP, evP, colsP, dw, most, sp, cnt)
+      if (cnt[2u64] != 0u64) { return 3u64 }
+      if (nA != nB) { return 4u64 }
+      if (!same(stA, stB)) { return 5u64 }
+      if (!same(qA, qB)) { return 6u64 }
+      val rows = cnt[0u64]
+      if (nA >= PGWIRE_ERR || nA > end -% at) { return 7u64 }
+      // the event: the documented words, the rest as it was
+      if (rows == 0u64) {
+        for (i in 0u64 until 12u64) { if (evA[i] != SENT || evB[i] != SENT) { return 8u64 } }
+      } else {
+        if (evA[EV_KIND] != MSG_ROW || evB[EV_KIND] != MSG_ROW) { return 9u64 }
+        if (evA[EV_REQ] != evB[EV_REQ] || evA[EV_REQ] == 0u64) { return 10u64 }
+        if (evA[EV_DONE] != 0u64 || evB[EV_DONE] != 0u64) { return 11u64 }
+        if (evA[EV_AT] != at || evA[EV_LEN] != nA) { return 12u64 }
+        if (evA[EV_A] != dw || evB[EV_A] != dw) { return 13u64 }
+        if (evA[EV_B] != rows) { return 14u64 }
+        if (evA[EV_C] != 0u64 || evB[EV_C] != 0u64) { return 15u64 }
+        for (i in 8u64 until 12u64) { if (evA[i] != evB[i]) { return 16u64 } }
+      }
+      // the spans: those of pgwire_next, from `at`, NULL as 0xFFFFFFFF; nothing else written
+      for (r in 0u64 until rows) {
+        for (c in 0u64 until dw) {
+          val i = 2u64 * (r * dw + c)
+          val off = sp[i] -% at
+          val n = sp[i + 1u64]
+          if (sp[i] < at || off > 0xFFFF_FFFFu64) { return 17u64 }
+          if (spans[i].toU64() != off) { return 18u64 }
+          if (spans[i + 1u64].toU64() != (if (n == NULL_LEN) { 0xFFFF_FFFFu64 } else { n })) { return 19u64 }
+          if (n != NULL_LEN && (n > 0x7FFF_FFFFu64 || off +% n > end -% at)) { return 20u64 }
+        }
+      }
+      for (i in rows * 2u64 * dw until SPANS) { if (spans[i] != mark(i)) { return 21u64 } }
+      // what pgwire_next says next, on both
+      evA.fill(SENT)
+      evB.fill(SENT)
+      colsA.fill(SENT)
+      colsB.fill(SENT)
+      val rA = pgwire_next(stA, qA, buf, at + nA, end, evA, colsA)
+      val rB = pgwire_next(stB, qB, buf, at + nB, end, evB, colsB)
+      if (rA != rB) { return 22u64 }
+      if (!same(evA, evB) || !same(colsA, colsB)) { return 23u64 }
+      if (!same(stA, stB) || !same(qA, qB)) { return 24u64 }
+      stats[1u64] = stats[1u64] + (if (rows > 0u64) { 1u64 } else { 0u64 })
+      stats[2u64] = stats[2u64] + rows
+      if (rows > 1u64) { stats[3u64] = stats[3u64] + 1u64 }
+      if (cnt[1u64] == 1u64 && rows > 0u64) { stats[4u64] = stats[4u64] + 1u64 }
+      if (rows == 0u64 && rB >= PGWIRE_ERR && rB != E_ARG) { stats[5u64] = stats[5u64] + 1u64 }
+      if (rows > 0u64 && rB >= PGWIRE_ERR && rB != E_ARG) { stats[6u64] = stats[6u64] + 1u64 }
+      if (rows > 0u64 && rB == 0u64) { stats[7u64] = stats[7u64] + 1u64 }
+      if (rows > 0u64 && rB > 0u64 && rB < PGWIRE_ERR) { stats[8u64] = stats[8u64] + 1u64 }
+      if (dw == 0u64 && rows > 0u64) { stats[9u64] = stats[9u64] + 1u64 }
+      if (rows > 255u64) { stats[12u64] = stats[12u64] + 1u64 }
+      if (cnt[1u64] == 1u64 && rows > 0u64 && dw > 0u64 && l % (2u64 * dw) != 0u64) {
+        stats[13u64] = stats[13u64] + 1u64
+      }
+    }
+  }
+  0u64
+}
+
+// ---- whole conversations --------------------------------------------------------------------
+
+// The server's answers to a request of kind k (0 Execute and Sync, 1 Query) of w columns.
+fun answers(b: &mut Buf<U8>, s: &mut U64, k: U64, w: U64, rows: U64) {
+  if (k == 1u64) {
+    b.append(b"T\x00\x00\x00\x1A\x00\x01n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x08\xFF\xFF\xFF\xFF\x00\x01")
+  }
+  for (i in 0u64 until rows) {
+    val c = below(s, 40u64)
+    if (c < 34u64) {
+      goodRow(b, s, w)
+    } else if (c < 36u64) {
+      val ow = (w + 1u64 + below(s, 3u64)) % 12u64
+      goodRow(b, s, ow)
+    } else if (c < 37u64) {
+      val start = b.len
+      goodRow(b, s, w)
+      val dk = below(s, 8u64)
+      damage(b, start, dk, s)
+    } else if (c < 38u64) {
+      b.append(b"N\x00\x00\x00\x1ESNOTICE\x00VNOTICE\x00C00000\x00M\x00\x00")
+    } else {
+      b.append(b"S\x00\x00\x00\x0BTimeZ\x00\x00")
+    }
+  }
+  if (below(s, 12u64) == 0u64) {
+    b.append(b"E\x00\x00\x00\x1CSERROR\x00VERROR\x00C22012\x00M\x00\x00")
+  } else {
+    b.append(b"C\x00\x00\x00\x0DSELECT 1\x00")
+  }
+  b.append(b"Z\x00\x00\x00\x05I")
+}
+
+// The words of an event that is not a row; an ErrorResponse has three more.
+fun note(tr: &mut Buf<U64>, ev: &Array<U64, 12>) {
+  for (i in 0u64 until 8u64) { tr.push(ev[i]) }
+  if (ev[EV_KIND] == MSG_ERROR) { for (i in 8u64 until 11u64) { tr.push(ev[i]) } }
+}
+
+// Reads buf as a client does, a piece at a time: with pgwire_rows first when `rows`, then
+// pgwire_next, until the bytes or the connection are used up. What it saw goes into tr: every
+// event, every row with its request and its column spans (the first 12 columns), every error.
+// taken[0], [1]: the rows and the calls of pgwire_rows that gave some. The offset it stopped at.
+partial fun drive(rows: Bool, seed: U64, w0: U64, buf: &Bytes, st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 8>, tr: &mut Buf<U64>, taken: &mut Array<U64, 2>): U64 {
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 24> = [0; 24]
+  var spans: Array<U32, 256> = [0u32; 256]
+  var c = seed
+  var d = seed ^ 0x5555_5555u64
+  var at = 0u64
+  var end = 0u64
+  var w = w0
+  var fin = false
+  while (!fin) {
+    if (end < buf.len) { end = least(buf.len, end + 1u64 + below(c, 70u64)) }
+    var go = true
+    while (go) {
+      if (rows) {
+        val k = below(d, 8u64)
+        val ask = if (below(d, 10u64) == 0u64) { below(d, 4u64) } else { w }
+        val l = if (k == 0u64) { 0u64 } else if (k == 1u64) { 1u64 } else if (k == 2u64) {
+          if (ask > 0u64 && ask < 100u64) { 2u64 * ask - 1u64 } else { 2u64 }
+        } else if (k == 3u64) {
+          if (ask < 100u64) { 2u64 * ask } else { 6u64 }
+        } else if (k == 4u64) {
+          if (ask < 60u64) { 6u64 * ask + 1u64 } else { 6u64 }
+        } else { 256u64 }
+        val n = pgwire_rows(st, q, buf, at, end, ev, spans.sub(0u64, l), ask)
+        if (n > 0u64) {
+          taken[0u64] = taken[0u64] + ev[EV_B]
+          taken[1u64] = taken[1u64] + 1u64
+          for (r in 0u64 until ev[EV_B]) {
+            tr.push(MSG_ROW)
+            tr.push(ev[EV_REQ])
+            tr.push(ask)
+            for (j in 0u64 until least(ask, 12u64)) {
+              val i = 2u64 * (r * ask + j)
+              tr.push(at + spans[i].toU64())
+              tr.push(if (spans[i + 1u64] == 0xFFFF_FFFFu32) { NULL_LEN } else { spans[i + 1u64].toU64() })
+            }
+          }
+          at = at + n
+        }
+      }
+      val r = pgwire_next(st, q, buf, at, end, ev, cols)
+      if (r >= PGWIRE_ERR) {
+        tr.push(r)
+        fin = true
+        go = false
+      } else if (r == 0u64) {
+        go = false
+      } else {
+        if (ev[EV_KIND] == MSG_ROW) {
+          w = ev[EV_A]
+          tr.push(MSG_ROW)
+          tr.push(ev[EV_REQ])
+          tr.push(ev[EV_A])
+          for (j in 0u64 until least(ev[EV_A], 12u64)) {
+            tr.push(cols[2u64 * j])
+            tr.push(cols[2u64 * j + 1u64])
+          }
+        } else {
+          note(tr, ev)
+        }
+        at = at + r
+      }
+    }
+    if (end >= buf.len) { fin = true }
+  }
+  at
+}
+
+partial fun talkRound(s: &mut U64, stats: &mut Array<U64, 15>): U64 {
+  var st0: Array<U64, 24> = [0; 24]
+  var q0: Array<U64, 8> = [0; 8]
+  var ev0: Array<U64, 12> = [0; 12]
+  var colsS: Array<U64, 640> = [0; 640]
+  val z = setup(10u64, s, 0u64, st0, q0, ev0, colsS)
+  if (z != 0u64) { return 100u64 + z }
+  // the requests, announced to both connections, and the server's bytes for them
+  var o = [0u8; 64]
+  var buf = Bytes()
+  val n = below(s, 5u64) + 1u64
+  var first = 0u64
+  for (i in 0u64 until n) {
+    val k = below(s, 2u64)
+    val w = if (below(s, 6u64) == 0u64) { 0u64 } else { below(s, 6u64) + 1u64 }
+    if (i == 0u64) { first = w }
+    var m = pgwire_put_query(o, 0u64, b"SELECT 1")
+    if (k == 0u64) {
+      val e = pgwire_put_execute(o, 0u64, b"", 0u64)
+      m = pgwire_put_sync(o, e)
+    }
+    if (pgwire_track(st0, q0, o, 0u64, m) != i + 1u64) { return 101u64 }
+    val nr = below(s, 40u64)
+    answers(buf, s, k, w, nr)
+  }
+  if (below(s, 2u64) == 0u64) { hostile(buf, s) }
+  if (below(s, 6u64) == 0u64) { buf.truncate(below(s, buf.len) + 1u64) }
+  val seed = rand(s)
+  var stA: Array<U64, 24> = [0; 24]
+  var qA: Array<U64, 8> = [0; 8]
+  var stB: Array<U64, 24> = [0; 24]
+  var qB: Array<U64, 8> = [0; 8]
+  stA.copyFrom(st0)
+  qA.copyFrom(q0)
+  stB.copyFrom(st0)
+  qB.copyFrom(q0)
+  var trA = Buf<U64>()
+  var trB = Buf<U64>()
+  var takenA: Array<U64, 2> = [0; 2]
+  var takenB: Array<U64, 2> = [0; 2]
+  val atA = drive(true, seed, first, buf, stA, qA, trA, takenA)
+  val atB = drive(false, seed, first, buf, stB, qB, trB, takenB)
+  if (atA != atB) { return 1u64 }
+  if (trA.len != trB.len) { return 2u64 }
+  for (i in 0u64 until trA.len) { if (trA[i] != trB[i]) { return 3u64 } }
+  if (!same(stA, stB) || !same(qA, qB)) { return 4u64 }
+  stats[10u64] = stats[10u64] + takenA[0u64]
+  stats[11u64] = stats[11u64] + takenA[1u64]
+  0u64
+}
+
+// Rows of more than 1600 columns, which callRound's arrays cannot hold: one to three of them, spans
+// for all, for all but a word, for more, or for half of the last one. Against pgwire_next.
+partial fun wideRound(s: &mut U64, stats: &mut Array<U64, 15>): U64 {
+  val wk = below(s, 3u64)
+  val w = if (wk == 0u64) { 1601u64 } else if (wk == 1u64) { 1700u64 } else { 2000u64 }
+  val m = below(s, 3u64) + 1u64
+  var st0: Array<U64, 24> = [0; 24]
+  var q0: Array<U64, 8> = [0; 8]
+  var ev0: Array<U64, 12> = [0; 12]
+  var colsS: Array<U64, 640> = [0; 640]
+  val z = setup(0u64, s, 0u64, st0, q0, ev0, colsS)
+  if (z != 0u64) { return 100u64 + z }
+  var buf = Bytes()
+  for (i in 0u64 until m) { goodRow(buf, s, w) }
+  if (below(s, 3u64) == 0u64) { other(buf, s) }
+  val full = 2u64 * w * m
+  val lk = below(s, 4u64)
+  val l = if (lk == 0u64) { full } else if (lk == 1u64) { full - 1u64 } else if (lk == 2u64) {
+    full + 7u64
+  } else { 2u64 * w * (m - 1u64) + w }
+  var stA: Array<U64, 24> = [0; 24]
+  var qA: Array<U64, 8> = [0; 8]
+  var evA: Array<U64, 12> = [0; 12]
+  var stB: Array<U64, 24> = [0; 24]
+  var qB: Array<U64, 8> = [0; 8]
+  var evB: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 4096> = [0; 4096]
+  var spans: Array<U32, 12288> = [0u32; 12288]
+  stA.copyFrom(st0)
+  qA.copyFrom(q0)
+  stB.copyFrom(st0)
+  qB.copyFrom(q0)
+  for (i in 0u64 until 12288u64) { spans[i] = mark(i) }
+  val nA = pgwire_rows(stA, qA, buf, 0u64, buf.len, evA, spans.sub(0u64, l), w)
+  val most = l / (2u64 * w)
+  var at = 0u64
+  var rows = 0u64
+  var more = true
+  while (more && rows < most) {
+    val r = pgwire_next(stB, qB, buf, at, buf.len, evB, cols)
+    if (r == 0u64 || r >= PGWIRE_ERR || evB[EV_KIND] != MSG_ROW || evB[EV_A] != w) {
+      more = false
+    } else {
+      for (c in 0u64 until 2u64 * w) {
+        val i = 2u64 * w * rows + c
+        val want = if (c % 2u64 == 1u64 && cols[c] == NULL_LEN) { 0xFFFF_FFFFu64 } else { cols[c] }
+        if (spans[i].toU64() != want) { return 3u64 }
+      }
+      at = at + r
+      rows = rows + 1u64
+    }
+  }
+  if (nA != at) { return 4u64 }
+  if (rows > 0u64 && (evA[EV_B] != rows || evA[EV_A] != w || evA[EV_LEN] != nA)) { return 5u64 }
+  if (rows == 0u64 && evA[EV_KIND] != 0u64) { return 6u64 }
+  if (!same(stA, stB) || !same(qA, qB)) { return 7u64 }
+  for (i in rows * 2u64 * w until 12288u64) { if (spans[i] != mark(i)) { return 8u64 } }
+  if (rows > 0u64) { stats[14u64] = stats[14u64] + 1u64 }
+  0u64
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val rounds = if (args.len() > 0u64) { num(args.bytes(0u64)) } else { 2000u64 }
+  var s = if (args.len() > 1u64) { num(args.bytes(1u64)) } else { 1u64 }
+  var stats: Array<U64, 15> = [0; 15]
+  for (round in 0u64 until rounds) {
+    val r = callRound(s, stats)
+    if (r != 0u64) {
+      out.println("FAIL  round $round, one call: check $r")
+      return 1u8
+    }
+    if (round % 40u64 == 0u64) {
+      val wd = wideRound(s, stats)
+      if (wd != 0u64) {
+        out.println("FAIL  round $round, rows of more than 1600 columns: check $wd")
+        return 1u8
+      }
+    }
+    if (round % 4u64 == 0u64) {
+      val t = talkRound(s, stats)
+      if (t != 0u64) {
+        out.println("FAIL  round $round, a conversation: check $t")
+        return 1u8
+      }
+    }
+  }
+  if (stats[1u64] == 0u64 || stats[3u64] == 0u64 || stats[4u64] == 0u64 || stats[5u64] == 0u64
+      || stats[6u64] == 0u64 || stats[7u64] == 0u64 || stats[8u64] == 0u64 || stats[9u64] == 0u64
+      || stats[10u64] == 0u64 || stats[12u64] == 0u64 || stats[13u64] == 0u64 ||
+      stats[14u64] == 0u64) {
+    out.println("FAIL  a case never came up: ${stats[0u64]} ${stats[1u64]} ${stats[2u64]} ${stats[3u64]} ${stats[4u64]} ${stats[5u64]} ${stats[6u64]} ${stats[7u64]} ${stats[8u64]} ${stats[9u64]} ${stats[10u64]} ${stats[12u64]} ${stats[13u64]} ${stats[14u64]}")
+    return 1u8
+  }
+  out.println("${rounds} rounds: ${stats[0u64]} calls, ${stats[1u64]} took rows, ${stats[2u64]} rows, ${stats[3u64]} took several, ${stats[4u64]} stopped for room, ${stats[5u64]} stopped before an error and ${stats[6u64]} after rows, ${stats[7u64]} then needed more bytes, ${stats[8u64]} then read a message, ${stats[9u64]} of width 0; ${stats[12u64]} took more than 255, ${stats[13u64]} stopped for part of a row, ${stats[14u64]} calls on rows of over 1600 columns; conversations: ${stats[10u64]} rows in ${stats[11u64]} calls")
+  0u8
+}

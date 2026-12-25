@@ -1,0 +1,9 @@
+[package]
+name = "vectorstest"
+
+[deps]
+pgwire = { path = "../.." }
+
+[[bin]]
+name = "vectorstest"
+entry = "main.clvr"

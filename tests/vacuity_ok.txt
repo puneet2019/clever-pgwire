@@ -1,0 +1,13 @@
+# Laws whose guard `clever laws --vacuity` sampling seldom or never makes false, with the
+# evidence that it can be false; tools/vacuity.sh reads it in tests/run.sh step 1. Add a line
+# only with its reason, after reading the law and its function.
+#   LAW bv (reason)          the solver must report `bv ok law LAW: the guard is false at ...`
+#   LAW witness=W (reason)   LAW must be proven in the same run, and W, a law of src/laws.clvr,
+#                            must be proven or pass `clever test`
+ready_needs_auth bv (the guard is false only at ph = PH_STARTING, tag = MSG_READY, or PH_READY)
+starting_needs_ok bv (the guard is false only at ph = PH_AUTH, tag = MSG_AUTH, code = AUTH_OK)
+word_last_is_top bv (the guard is false only for a word below the step k that is put on top)
+span_inside bv (the guard is false only for a span inside the buffer of exactly the width)
+track_keeps_error witness=poison_example (arrays are outside the solver's fragment)
+int4_inside witness=int4_example (the sampler seldom draws a span of 4 bytes inside the buffer)
+row_size_value bv (the guard is false only for a length field of 6 or more, at most the limit, in the bytes there, and a count equal to the width)

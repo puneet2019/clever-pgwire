@@ -1,0 +1,92 @@
+package pgwire
+
+// One column of a row, from the span pgwire_next gave: the binary forms of int2, int4, int8,
+// bool, float4 and float8, and the text of a column in the text format. docs/DESIGN.md
+// "Values".
+//
+// The forms are those of the server's send functions (src/backend/utils/adt: int2send,
+// int4send, int8send, boolsend, float4send, float8send): integers big-endian, floats as the
+// integer of their IEEE 754 bits, a bool one byte, 0 or 1. The documentation says only
+// "network byte order" for integers (53.1.3), so tests/live.sh compares every form with a
+// server's.
+
+// Is b[at, at + n) a value `width` bytes wide? 0, E_NULL, E_WIDTH, or E_ARG when the span is
+// not inside b.
+internal fun spanCheck(size: U64, at: U64, n: U64, width: U64): U64 =
+  if (n == NULL_LEN) {
+    E_NULL
+  } else if (n != width) {
+    E_WIDTH
+  } else if (at > size || n > size -% at) {
+    E_ARG
+  } else {
+    0u64
+  }
+
+internal fun readInt(b: &Bytes, at: U64, n: U64, width: U64, v: &mut Array<I64, 1>): U64 {
+  val r = spanCheck(b.len, at, n, width)
+  if (r != 0u64) { return r }
+  v[0u64] = if (width == 8u64) {
+    rd64(b, at).truncI64()
+  } else if (width == 4u64) {
+    signed32(rd32(b, at)).truncI64()
+  } else {
+    signed16(rd16(b, at)).truncI64()
+  }
+  0u64
+}
+
+internal fun readBool(b: &Bytes, at: U64, n: U64, v: &mut Array<I64, 1>): U64 {
+  val r = spanCheck(b.len, at, n, 1u64)
+  if (r != 0u64) { return r }
+  val x = rd8(b, at)
+  if (x > 1u64) { return E_VALUE }
+  v[0u64] = if (x == 1u64) { 1i64 } else { 0i64 }
+  0u64
+}
+
+// v = the value's 4 or 8 bytes as a number: a float's IEEE 754 bits.
+internal fun readBits(b: &Bytes, at: U64, n: U64, width: U64, v: &mut Array<U64, 1>): U64 {
+  val r = spanCheck(b.len, at, n, width)
+  if (r != 0u64) { return r }
+  v[0u64] = if (width == 8u64) { rd64(b, at) } else { rd32(b, at) }
+  0u64
+}
+
+// Copies the value to out; its length. (The span itself is the text, with nothing to copy.)
+internal fun readText(b: &Bytes, at: U64, n: U64, out: &mut Bytes): U64 {
+  val r = spanCheck(b.len, at, n, n)
+  if (r != 0u64) { return r }
+  if (copyIn(out, 0u64, b, at, n)) { n } else { E_SPACE }
+}
+
+// ---- floats for CleverLang callers ----------------------------------------------------------
+//
+// No exports: `clever header` has no C type for a float, so the C ABI passes a float's bits
+// (pgwire_float4_bits and the three like it), and these convert them. Every value comes through
+// exactly but a NaN: CleverLang has one NaN, so its sign and payload are lost. The _bits
+// functions keep them.
+
+// v = the float4 at buf[at, at + len); results as pgwire_int4's.
+fun pgwire_float4(buf: &Bytes, at: U64, len: U64, v: &mut Array<F32, 1>): U64 {
+  var x: Array<U64, 1> = [0; 1]
+  val r = readBits(buf, at, len, 4u64, x)
+  if (r == 0u64) { v[0u64] = F32.fromBits(x[0u64].truncU32()) }
+  r
+}
+
+// v = the float8 at buf[at, at + len); results as pgwire_int8's.
+fun pgwire_float8(buf: &Bytes, at: U64, len: U64, v: &mut Array<F64, 1>): U64 {
+  var x: Array<U64, 1> = [0; 1]
+  val r = readBits(buf, at, len, 8u64, x)
+  if (r == 0u64) { v[0u64] = F64.fromBits(x[0u64]) }
+  r
+}
+
+// A float4 parameter at out[at ..]; the position after it.
+fun pgwire_param_float4(out: &mut Bytes, at: U64, v: F32): U64 =
+  putNumber(out, at, v.toBits().toU64(), 4u64)
+
+// A float8 parameter at out[at ..]; the position after it.
+fun pgwire_param_float8(out: &mut Bytes, at: U64, v: F64): U64 =
+  putNumber(out, at, v.toBits(), 8u64)

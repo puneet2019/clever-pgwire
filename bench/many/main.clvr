@@ -1,0 +1,254 @@
+package manybench
+
+// DataRow decoding on one core, no socket: 200,000 rows in one buffer, read with one call of
+// pgwire_next a row, and with pgwire_rows taking 16, 64 or 256 rows a call; in each every
+// column is read with its accessor and the sum is checked. Then what a call of pgwire_rows
+// costs when it takes nothing, and a result of one row and a CommandComplete read both ways.
+// Best of 35 runs of each. `manybench`; exits 1 if a sum is wrong.
+import pgwire.*
+
+const ROWS: U64 = 200000u64
+const PERCALL: Array<U64, 3> = [16u64, 64u64, 256u64]
+
+fun narrow(b: &mut Buf<U8>, i: U64) {              // int4
+  b.append(b"D\x00\x00\x00\x0E\x00\x01\x00\x00\x00\x04")
+  b.pushBe32(i.truncU32())
+}
+
+fun wide(b: &mut Buf<U8>, i: U64) {                // int4, int8, text of 16 bytes, NULL, float8
+  b.append(b"D\x00\x00\x00\x3E\x00\x05\x00\x00\x00\x04")
+  b.pushBe32(i.truncU32())
+  b.pushBe32(8u32)
+  b.pushBe64(i)
+  b.pushBe32(16u32)
+  b.append(b"0123456789abcdef")
+  b.append(b"\xFF\xFF\xFF\xFF\x00\x00\x00\x08\x3F\xF0\x00\x00\x00\x00\x00\x00")
+}
+
+// A connection whose oldest request is an Execute without a Sync, so rows are the reply.
+partial fun connect(st: &mut Array<U64, 24>, q: &mut Array<U64, 4>, ev: &mut Array<U64, 12>,
+  c: &mut Array<U64, 16>): Bool {
+  val z = pgwire_init(st, q, ACCEPT_NONE, 0u64, 0u64)
+  val a = pgwire_next(st, q, b"R\x00\x00\x00\x08\x00\x00\x00\x00", 0u64, 9u64, ev, c)
+  val r = pgwire_next(st, q, b"Z\x00\x00\x00\x05I", 0u64, 6u64, ev, c)
+  z == 0u64 && a == 9u64 && r == 6u64
+    && pgwire_track(st, q, b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00", 0u64, 10u64) == 1u64
+}
+
+// One call of pgwire_next a row; the sum of what was read, or 0 when a row was refused.
+partial fun readNext(b: &Bytes, five: Bool, look: Bool): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var c: Array<U64, 16> = [0; 16]
+  if (!connect(st, q, ev, c)) { return 0u64 }
+  var at = 0u64
+  var sum = 0u64
+  var i: Array<I64, 1> = [0; 1]
+  var f: Array<F64, 1> = [0.0f64]
+  while (at < b.len) {
+    val n = pgwire_next(st, q, b, at, b.len, ev, c)
+    if (n == 0u64 || n >= PGWIRE_ERR) { return 0u64 }
+    if (!look) {
+      sum = sum +% 1u64
+    } else {
+      if (pgwire_int4(b, c[0], c[1], i) != 0u64) { return 0u64 }
+      sum = sum +% i[0].truncU64()
+      if (five) {
+        if (pgwire_int8(
+          b,
+          c[2],
+          c[3],
+          i
+        ) != 0u64 || c[5] != 16u64 || c[7] != NULL_LEN) { return 0u64 }
+        if (pgwire_float8(b, c[8], c[9], f) != 0u64 || f[0] != 1.0f64) { return 0u64 }
+        sum = sum +% i[0].truncU64()
+      }
+    }
+    at = at + n
+  }
+  sum
+}
+
+// `per` rows a call of pgwire_rows, the spans read as the offsets from `at` they are.
+partial fun readRows(b: &Bytes, five: Bool, per: U64, look: Bool, extra: U64): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var c: Array<U64, 16> = [0; 16]
+  var spans: Array<U32, 4096> = [0u32; 4096]
+  if (!connect(st, q, ev, c)) { return 0u64 }
+  // the width is a number the compiler cannot see, as a client's is (extra is 0)
+  val width = (if (five) { 5u64 } else { 1u64 }) + extra
+  var at = 0u64
+  var sum = 0u64
+  var i: Array<I64, 1> = [0; 1]
+  var f: Array<F64, 1> = [0.0f64]
+  while (at < b.len) {
+    val n = pgwire_rows(st, q, b, at, b.len, ev, spans.sub(0u64, 2u64 * width * per), width)
+    if (n == 0u64 || n >= PGWIRE_ERR) { return 0u64 }
+    val rows = ev[EV_B]
+    if (!look) { sum = sum +% rows }
+    for (r in 0u64 until (if (look) { rows } else { 0u64 })) {
+      val k = 2u64 * width * r
+      if (pgwire_int4(b, at + spans[k].toU64(), spans[k + 1u64].toU64(), i) != 0u64) { return 0u64 }
+      sum = sum +% i[0].truncU64()
+      if (five) {
+        if (pgwire_int8(b, at + spans[k + 2u64].toU64(), spans[k + 3u64].toU64(), i) != 0u64
+            || spans[k + 5u64] != 16u32 || spans[k + 7u64] != 0xFFFF_FFFFu32) { return 0u64 }
+        if (pgwire_float8(b, at + spans[k + 8u64].toU64(), spans[k + 9u64].toU64(), f) != 0u64
+            || f[0] != 1.0f64) { return 0u64 }
+        sum = sum +% i[0].truncU64()
+      }
+    }
+    at = at + n
+  }
+  sum
+}
+
+// A call that takes nothing, `calls` times; its result added up.
+partial fun refuse(b: &Bytes, width: U64, room: U64, calls: U64, empty: Bool): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var c: Array<U64, 16> = [0; 16]
+  var spans: Array<U32, 64> = [0u32; 64]
+  if (!connect(st, q, ev, c)) { return 1u64 }
+  if (empty) { st.fill(0u64) }
+  var t = 0u64
+  for (k in 0u64 until calls) {
+    t = t +% pgwire_rows(st, q, b, 0u64, b.len, ev, spans.sub(0u64, room), width)
+  }
+  t
+}
+
+// A result of one row and a CommandComplete, `calls` times, the connection put back each time:
+// pgwire_next twice, or pgwire_rows and then pgwire_next.
+partial fun oneRow(b: &Bytes, rows: Bool, calls: U64): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var c: Array<U64, 16> = [0; 16]
+  var spans: Array<U32, 16> = [0u32; 16]
+  if (!connect(st, q, ev, c)) { return 1u64 }
+  var st1: Array<U64, 24> = [0; 24]
+  var q1: Array<U64, 4> = [0; 4]
+  st1.copyFrom(st)
+  q1.copyFrom(q)
+  var t = 0u64
+  for (k in 0u64 until calls) {
+    st.copyFrom(st1)
+    q.copyFrom(q1)
+    var at = 0u64
+    if (rows) {
+      at = pgwire_rows(st, q, b, 0u64, b.len, ev, spans, 1u64)
+    } else {
+      at = pgwire_next(st, q, b, 0u64, b.len, ev, c)
+    }
+    t = t +% pgwire_next(st, q, b, at, b.len, ev, c)
+  }
+  t
+}
+
+// The rows of b read by variant v: 0 pgwire_next, 1 to 3 pgwire_rows with 16, 64, 256 rows a call,
+// 4 pgwire_next and 5 pgwire_rows with 64, both without reading a column.
+partial fun variant(v: U64, b: &Bytes, five: Bool, extra: U64): U64 {
+  if (v == 0u64) { return readNext(b, five, true) }
+  if (v < 4u64) { return readRows(b, five, PERCALL[v - 1u64], true, extra) }
+  if (v == 4u64) { return readNext(b, five, false) }
+  readRows(b, five, 64u64, false, extra)
+}
+
+fun variantName(v: U64): String {
+  if (v == 0u64) { return "pgwire_next" }
+  if (v == 1u64) { return "pgwire_rows, 16 a call" }
+  if (v == 2u64) { return "pgwire_rows, 64 a call" }
+  if (v == 3u64) { return "pgwire_rows, 256 a call" }
+  if (v == 4u64) { return "pgwire_next, no column read" }
+  "pgwire_rows, 64 a call, no column read"
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  for (k in 0u64 until 2u64) {
+    val five = k == 1u64
+    var b = Bytes()
+    for (i in 1u64 until ROWS + 1u64) { if (five) { wide(b, i) } else { narrow(b, i) } }
+    val want = ROWS * (ROWS + 1u64) / 2u64 * (k + 1u64)
+    val size = b.len / ROWS
+    // variant 0: pgwire_next; 1 to 3: pgwire_rows with 16, 64, 256 rows a call; 4, 5: the same
+    // two (pgwire_rows with 64) without reading a column
+    for (v in 0u64 until 6u64) {
+      var best = 0xFFFF_FFFF_FFFFu64
+      for (run in 0u64 until 35u64) {
+        val t0 = clock.now()
+        val got = variant(v, b, five, args.len())
+        val dt = clock.now() - t0
+        if (got != (if (v < 4u64) { want } else { ROWS })) {
+          out.println("FAIL  sum $got, not $want")
+          return 1u8
+        }
+        if (dt < best) { best = dt }
+      }
+      val ps = best * 1000u64 / ROWS
+      val name = variantName(v)
+      out.println("rows of $size bytes: $name: $ps ps a row")
+    }
+  }
+  // what a call that takes nothing costs
+  var cc = Bytes()
+  cc.append(b"C\x00\x00\x00\x0DSELECT 1\x00")
+  var other = Bytes()
+  for (i in 0u64 until 8u64) { narrow(other, i) }
+  var one = Bytes()
+  narrow(one, 7u64)
+  one.append(b"C\x00\x00\x00\x0DSELECT 1\x00")
+  var bad = Bytes()
+  bad.append(b"D\x00\x00\x00\x0F\x00\x01\x00\x00\x00\x04\x00\x00\x00\x07\x00")
+  val calls = 10000000u64
+  for (case in 0u64 until 6u64) {
+    var best = 0xFFFF_FFFF_FFFFu64
+    for (run in 0u64 until 15u64) {
+      val t0 = clock.now()
+      var got = 0u64
+      if (case == 0u64) { got = refuse(cc, 1u64, 64u64, calls, false) }
+      if (case == 1u64) { got = refuse(other, 2u64, 64u64, calls, false) }
+      if (case == 2u64) { got = refuse(other, 1u64, 0u64, calls, false) }
+      if (case == 3u64) { got = refuse(other, 1u64, 64u64, calls, true) }
+      if (case == 4u64) { got = refuse(bad, 1u64, 64u64, calls, false) }
+      if (case == 5u64) { got = refuse(cc, 1u64, 64u64, calls, true) }
+      val dt = clock.now() - t0
+      if (got != 0u64) {
+        out.println("FAIL  a refusal gave $got")
+        return 1u8
+      }
+      if (dt < best) { best = dt }
+    }
+    val ps = best * 1000u64 / calls
+    val name =
+      if (case == 0u64) { "the next message is a CommandComplete" } else if (case == 1u64) {
+        "a row of another width"
+      } else if (case == 2u64) { "no room in spans" } else if (case == 3u64) {
+        "not a connection"
+      } else if (case == 4u64) { "a row with a byte left over" } else { "not a connection, a CommandComplete" }
+    out.println("pgwire_rows takes nothing: $name: $ps ps a call")
+  }
+  val pairs = 5000000u64
+  for (case in 0u64 until 2u64) {
+    var best = 0xFFFF_FFFF_FFFFu64
+    for (run in 0u64 until 15u64) {
+      val t0 = clock.now()
+      val got = oneRow(one, case == 1u64, pairs)
+      val dt = clock.now() - t0
+      if (got == 0u64) {
+        out.println("FAIL  one row and a CommandComplete")
+        return 1u8
+      }
+      if (dt < best) { best = dt }
+    }
+    val ps = best * 1000u64 / pairs
+    val name = if (case == 0u64) { "pgwire_next, pgwire_next" } else { "pgwire_rows, pgwire_next" }
+    out.println("a row and a CommandComplete (state put back each time): $name: $ps ps")
+  }
+  0u8
+}

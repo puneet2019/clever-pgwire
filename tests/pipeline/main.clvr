@@ -1,0 +1,503 @@
+package pipelinetest
+
+// The reply queue against a model of the server written from the PostgreSQL 17 documentation
+// (53.2.2 to 53.2.4): random requests, in both modes (`pipeline`: a Sync ends every request;
+// `batch`: one Sync for many), errors at random steps, asynchronous messages between any two
+// replies, a FATAL error now and then, requests announced as late as they may be, bytes arriving
+// in random pieces. The model says for every message which request it answers, whether it is
+// that request's last, which requests were skipped, which message of the request an error is
+// about and where its group began; and between any two messages how many requests are pending,
+// and whether waiting without a Sync makes sense. Then the same streams with bytes changed: any result is
+// allowed but a trap, a span outside the bytes received, or a cursor that stands still.
+// `pipelinetest [ROUNDS [SEED]]`; exits 1 if any check fails.
+import pgwire.*
+
+fun rand(s: &mut U64): U64 {                       // SplitMix64
+  s = s +% 0x9E37_79B9_7F4A_7C15u64
+  var z = s
+  z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9u64
+  z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EBu64
+  z ^ (z >> 31)
+}
+
+fun below(s: &mut U64, n: U64): U64 = rand(s) % n
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { x = x *% 10u64 +% (c -% 48u8).toU64() }
+  x
+}
+
+// ---- the model ------------------------------------------------------------------------------
+
+// What the client must be told about one message: nine words.
+const X_KIND: U64 = 0u64
+const X_REQ: U64 = 1u64
+const X_DONE: U64 = 2u64
+const X_NEED: U64 = 3u64                           // the request that must be announced by now
+const X_FROM: U64 = 4u64
+const X_SKIPPED: U64 = 5u64
+const X_STEP: U64 = 6u64                           // for an error: the message that failed,
+const X_PLACE: U64 = 7u64                          // its place in the request, and
+const X_GROUP: U64 = 8u64                          // the first request of the group
+const X_WORDS: U64 = 9u64
+
+fun expect(x: &mut Buf<U64>, kind: U64, req: U64, done: Bool, need: U64, from: U64, skipped: U64) {
+  x.push(kind)
+  x.push(req)
+  x.push(if (done) { 1u64 } else { 0u64 })
+  x.push(need)
+  x.push(from)
+  x.push(skipped)
+  for (i in 0u64 until 3u64) { x.push(0u64) }
+}
+
+// What an error is about, for the message expected last.
+fun about(x: &mut Buf<U64>, letter: U8, place: U64, group: U64) {
+  val e = x.len - X_WORDS
+  x[e + X_STEP] = if (letter == 89u8) { 83u64 } else if (letter == 83u8) { 68u64 } else {
+    letter.toU64()
+  }
+  x[e + X_PLACE] = place
+  x[e + X_GROUP] = group
+}
+
+fun bare(b: &mut Buf<U8>, tag: U8) {
+  b.push(tag)
+  b.pushBe32(4u32)
+}
+
+fun row(b: &mut Buf<U8>, req: U64) {               // one int8 column: the request's number
+  b.push(68u8)
+  b.pushBe32(18u32)
+  b.pushBe16(1u16)
+  b.pushBe32(8u32)
+  b.pushBe64(req)
+}
+
+fun fields(b: &mut Buf<U8>) { b.append(b"T\x00\x00\x00\x1A\x00\x01n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\x00\x08\xFF\xFF\xFF\xFF\x00\x01") }
+fun complete(b: &mut Buf<U8>) { b.append(b"C\x00\x00\x00\x0DSELECT 1\x00") }
+fun failure(b: &mut Buf<U8>) { b.append(b"E\x00\x00\x00\x1CSERROR\x00VERROR\x00C22012\x00M\x00\x00") }
+fun fatal(b: &mut Buf<U8>) { b.append(b"E\x00\x00\x00\x1CSFATAL\x00VFATAL\x00C57P01\x00M\x00\x00") }
+fun status(b: &mut Buf<U8>) { b.append(b"Z\x00\x00\x00\x05I") }
+
+// Sometimes an asynchronous message, which answers nobody.
+fun noise(b: &mut Buf<U8>, x: &mut Buf<U64>, s: &mut U64, need: U64) {
+  val k = below(s, 24u64)
+  if (k == 0u64) {
+    b.append(b"N\x00\x00\x00\x1ESNOTICE\x00VNOTICE\x00C00000\x00M\x00\x00")
+    expect(x, 78u64, 0u64, false, need, 0u64, 0u64)
+  } else if (k == 1u64) {
+    b.append(b"S\x00\x00\x00\x0BTimeZ\x00\x00")
+    expect(x, 83u64, 0u64, false, need, 0u64, 0u64)
+  } else if (k == 2u64) {
+    b.append(b"A\x00\x00\x00\x0C\x00\x00\x00\x09c\x00x\x00")
+    expect(x, 65u64, 0u64, false, need, 0u64, 0u64)
+  }
+}
+
+// The replies of step k ('P' 'B' 'S' 'D' 'E' 'C' 'Y' = Sync 'Q') of request r, all good; last:
+// nothing is left of r after it. n: the messages before the last one that an error cuts.
+fun answer(b: &mut Buf<U8>, x: &mut Buf<U64>, s: &mut U64, k: U8, r: U64, last: Bool, cut: Bool) {
+  if (k == 80u8 && !cut) {
+    bare(b, 49u8)
+    expect(x, 49u64, r, last, r, 0u64, 0u64)
+  } else if (k == 66u8 && !cut) {
+    bare(b, 50u8)
+    expect(x, 50u64, r, last, r, 0u64, 0u64)
+  } else if (k == 67u8 && !cut) {
+    bare(b, 51u8)
+    expect(x, 51u64, r, last, r, 0u64, 0u64)
+  } else if (k == 83u8 || k == 68u8) {
+    if (k == 83u8 && (!cut || below(s, 2u64) == 0u64)) {
+      b.append(b"t\x00\x00\x00\x0A\x00\x01\x00\x00\x00\x17")
+      expect(x, 116u64, r, false, r, 0u64, 0u64)
+      noise(b, x, s, r)
+    }
+    if (!cut) {
+      if (below(s, 2u64) == 0u64) { fields(b); expect(x, 84u64, r, last, r, 0u64, 0u64) } else {
+        bare(b, 110u8)
+        expect(x, 110u64, r, last, r, 0u64, 0u64)
+      }
+    }
+  } else if (k == 69u8 || k == 81u8) {
+    val sets = if (k == 81u8) { below(s, 3u64) + 1u64 } else { 1u64 }
+    for (j in 0u64 until sets) {
+      val stop = cut && j + 1u64 == sets
+      val rows = below(s, 4u64)
+      if (k == 81u8 && rows > 0u64) {
+        // more than one when a rule added a SELECT
+        val parts = if (below(s, 8u64) == 0u64) { 2u64 } else { 1u64 }
+        for (i in 0u64 until parts) {
+          fields(b)
+          expect(x, 84u64, r, false, r, 0u64, 0u64)
+        }
+      }
+      for (i in 0u64 until rows) {
+        row(b, r)
+        expect(x, 68u64, r, false, r, 0u64, 0u64)
+        noise(b, x, s, r)
+      }
+      if (!stop) {
+        val end = last && k == 69u8
+        if (rows == 0u64 && below(s, 3u64) == 0u64) {
+          bare(b, 73u8)
+          expect(x, 73u64, r, end, r, 0u64, 0u64)
+        } else if (k == 69u8 && below(s, 4u64) == 0u64) {
+          bare(b, 115u8)
+          expect(x, 115u64, r, end, r, 0u64, 0u64)
+        } else {
+          complete(b)
+          expect(x, 67u64, r, end, r, 0u64, 0u64)
+        }
+      }
+    }
+  }
+}
+
+// The steps of request r, as letters. mode 0: a Sync ends every request; 1: only `final` ones.
+fun steps(s: &mut U64, mode: U64, final: Bool): Bytes {
+  var k = Bytes()
+  val c = below(s, 8u64)
+  if (c < 4u64) { k.append(b"BE") } else if (c == 4u64) { k.append(b"PS") } else if (c == 5u64) { k.append(b"PBDE") } else if (c == 6u64) { k.append(if (below(
+    s,
+    4u64
+  ) == 0u64) { b"PSBDEBECBEC" } else { b"BECBE" }) } else if (below(
+    s,
+    2u64
+  ) == 0u64) { k.append(b"C") }
+  if (mode == 0u64 || final || k.len == 0u64) {
+    if (below(s, 6u64) == 0u64) { k.push(81u8) } else { k.push(89u8) }
+  }
+  k
+}
+
+// Does a Flush follow message j, an Execute, of the request k? In BECBE after the first one.
+fun flushAfter(k: &Bytes, j: U64): Bool =
+  k[j] == 69u8 && ((k.len + j) % 4u64 == 2u64 || ((k.len + j) % 4u64 == 3u64 && k.len > 2u64))
+
+// The messages of a request into o; their length.
+fun send(o: &mut Bytes, k: &Bytes): U64 {
+  val f: Array<U16, 1> = [1u16]
+  val nof: Array<U16, 0> = []
+  val nty: Array<U32, 0> = []
+  var p = 0u64
+  for (j in 0u64 until k.len) {
+    val c = k[j]
+    if (c == 80u8) { p = pgwire_put_parse(o, p, b"s", b"SELECT $1", nty) }
+    if (c == 66u8) { p = pgwire_put_bind(o, p, b"", b"s", nof, b"", 0u64, f) }
+    if (c == 83u8) { p = pgwire_put_describe(o, p, OF_STATEMENT, b"s") }
+    if (c == 68u8) { p = pgwire_put_describe(o, p, OF_PORTAL, b"") }
+    if (c == 69u8) { p = pgwire_put_execute(o, p, b"", 0u64) }
+    if (c == 67u8) { p = pgwire_put_close(o, p, OF_PORTAL, b"") }
+    if (c == 89u8) { p = pgwire_put_sync(o, p) }
+    if (c == 81u8) { p = pgwire_put_query(o, p, b"SELECT 1") }
+    if (flushAfter(k, j)) { p = pgwire_put_flush(o, p) }
+  }
+  p
+}
+
+// The server's side of all requests: its bytes and what the client must be told. end: the
+// message before which it ends the session (in all, from 0), if it comes to that.
+fun serve(b: &mut Buf<U8>, x: &mut Buf<U64>, s: &mut U64, reqs: &Buf<Bytes>, fail: U64,
+  end: U64) {
+  var skipping = false
+  var failed = 0u64
+  var group = 1u64                                 // the first request since the last ReadyForQuery
+  var done = 0u64                                  // messages so far
+  for (i in 0u64 until reqs.len) {
+    val r = i + 1u64
+    val n = reqs[i].len
+    for (j in 0u64 until n) {
+      val k = reqs[i][j]
+      val last = j + 1u64 == n
+      if (done == end) {
+        // its last words are about the oldest request without its last reply
+        val over = skipping && reqs[failed - 1u64][reqs[failed - 1u64].len - 1u64] != 89u8
+        val about1 = if (!skipping) { r } else if (over) { failed + 1u64 } else { failed }
+        val o =
+          if (skipping && !over) { reqs[failed - 1u64].len - 1u64 } else if (skipping) { 0u64 } else { j }
+        fatal(b)
+        expect(x, 69u64, about1, false, if (about1 > r) { about1 } else { r }, 0u64, 0u64)
+        about(x, reqs[about1 - 1u64][o], o, group)
+        return
+      }
+      done = done + 1u64
+      if (skipping) {
+        if (k == 89u8) {
+          skipping = false
+          // the failed request's own Sync skipped nobody; a Sync alone was not skipped itself
+          val m =
+            if (r == failed) { 0u64 } else if (n == 1u64) { r - failed - 1u64 } else { r - failed }
+          noise(b, x, s, r)
+          if (below(s, 16u64) == 0u64) {           // and the Sync itself fails
+            failure(b)
+            expect(x, 69u64, r, false, r, 0u64, 0u64)
+            about(x, k, j, group)
+          }
+          status(b)
+          group = r + 1u64
+          expect(x, 90u64, r, true, r, if (m == 0u64) { 0u64 } else { failed + 1u64 }, m)
+        }
+      } else {
+        val bad = below(s, 100u64) < fail
+        noise(b, x, s, r - (if (j == 0u64) { 1u64 } else { 0u64 }))
+        if (k != 89u8) { answer(b, x, s, k, r, last, bad) }
+        val ends = k == 89u8 || k == 81u8
+        if (bad) {
+          // an error is the request's last reply unless its own Sync is still to come
+          failure(b)
+          val more = ends || reqs[i][n - 1u64] == 89u8
+          expect(x, 69u64, r, !more, r, 0u64, 0u64)
+          about(x, k, j, group)
+          if (!ends) { skipping = true; failed = r }
+        }
+        if (ends) {
+          noise(b, x, s, r)
+          status(b)
+          group = r + 1u64
+          expect(x, 90u64, r, true, r, 0u64, 0u64)
+        }
+      }
+    }
+  }
+}
+
+// ---- the client -----------------------------------------------------------------------------
+
+const CAP: U64 = 32u64
+
+fun start(st: &mut Array<U64, 24>, q: &mut Array<U64, 32>, ev: &mut Array<U64, 12>,
+  cols: &mut Array<U64, 4>): Bool {
+  val a = pgwire_init(st, q, ACCEPT_NONE, 0u64, 0u64)
+  val b = pgwire_next(st, q, b"R\x00\x00\x00\x08\x00\x00\x00\x00", 0u64, 9u64, ev, cols)
+  val c = pgwire_next(st, q, b"Z\x00\x00\x00\x05I", 0u64, 6u64, ev, cols)
+  a == 0u64 && b == 9u64 && c == 6u64
+}
+
+// Announces request r + 1; 0 when it got that number.
+fun announce(st: &mut Array<U64, 24>, q: &mut Array<U64, 32>, reqs: &Buf<Bytes>, r: U64): U64 {
+  var o = [0u8; 512]
+  val n = send(o, reqs[r])
+  if (n >= PGWIRE_ERR) { return n }
+  val got = pgwire_track(st, q, o, 0u64, n)
+  if (got == r + 1u64) { 0u64 } else if (got == E_FULL) { E_FULL } else { 1u64 }
+}
+
+// Reads b against x. 0, or the number of the check that failed.
+partial fun follow(b: &Bytes, x: &Buf<U64>, reqs: &Buf<Bytes>, s: &mut U64, held: &mut U64): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 32> = [0; 32]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 4> = [0; 4]
+  if (!start(st, q, ev, cols)) { return 1u64 }
+  var at = 0u64
+  var end = 0u64
+  var i = 0u64
+  var sent = 0u64
+  var closed = 0u64                                // requests answered or skipped so far
+  var before = 0u64                                // the requests up to this one are over: they are
+  // before the last one that had a reply, or it
+  var over = 0u64                                  // 1: the oldest entry is one of them
+  var synced = 0u64                                // the newest request announced with a Sync
+  var pushed = 0u64                                // the request with the newest Sync, Query or
+  var pushedAt = 0u64                              // Flush, and its messages up to there
+  var place = 0u64                                 // the messages of request before + 1 answered
+  while (i * X_WORDS < x.len) {
+    val e = i * X_WORDS
+    while (sent < x[e + X_NEED] || (sent < reqs.len && below(
+      s,
+      3u64
+    ) == 0u64 && pgwire_queued(st) + 1u64 < CAP)) {
+      if (announce(st, q, reqs, sent) != 0u64) { return 2u64 }
+      val z = reqs[sent][reqs[sent].len - 1u64]
+      if (z == 89u8) { synced = sent + 1u64 }
+      for (j in 0u64 until reqs[sent].len) {
+        val c = reqs[sent][j]
+        if (c == 89u8 || c == 81u8 || flushAfter(reqs[sent], j)) {
+          pushed = sent + 1u64
+          pushedAt = j + 1u64
+        }
+      }
+      sent = sent + 1u64
+    }
+    if (pgwire_pending(st) != sent - before) { return 13u64 }
+    if (pgwire_queued(st) != sent - before + over) { return 14u64 }
+    val w = pgwire_wait(st)
+    if ((w == WAIT_NOTHING) != (sent == before && over == 0u64)) { return 15u64 }
+    if ((w == WAIT_SYNC) != (over == 1u64 && synced <= before)) { return 16u64 }
+    val asked = pushed > before + 1u64 || (pushed == before + 1u64 && place < pushedAt)
+    if ((w == WAIT_FLUSH) != (over == 0u64 && sent > before && !asked)) { return 20u64 }
+    if (w == WAIT_FLUSH && place > 0u64) { held = held + 1u64 }
+    val r = pgwire_next(st, q, b, at, end, ev, cols)
+    if (r >= PGWIRE_ERR) { return 3u64 }
+    if (r == 0u64) {
+      if (ev[EV_KIND] != 0u64 || at + ev[EV_A] <= end || end >= b.len) { return 4u64 }
+      end = end + 1u64 + below(s, 40u64)
+      if (end > b.len) { end = b.len }
+    } else {
+      if (r < 5u64 || r > end - at) { return 5u64 }
+      if (ev[EV_KIND] != x[e + X_KIND]) { return 6u64 }
+      if (ev[EV_REQ] != x[e + X_REQ]) { return 7u64 }
+      if (ev[EV_DONE] != x[e + X_DONE]) { return 8u64 }
+      if (ev[EV_KIND] == MSG_READY && (ev[EV_B] != x[e + X_FROM] || ev[EV_C] != x[e + X_SKIPPED])) { return 9u64 }
+      if (ev[EV_KIND] == MSG_ERROR && (ev[EV_STEP] != x[e + X_STEP] || ev[EV_STEP_AT] != x[e + X_PLACE]
+          || ev[EV_GROUP] != x[e + X_GROUP])) { return 17u64 }
+      if (ev[EV_KIND] == MSG_ROW) {
+        var v: Array<I64, 1> = [0; 1]
+        if (pgwire_int8(
+          b,
+          cols[0],
+          cols[1],
+          v
+        ) != 0u64 || v[0].truncU64() != ev[EV_REQ]) { return 10u64 }
+      }
+      if (ev[EV_KIND] == MSG_ERROR && ev[EV_C] == 1u64) {
+        // over for good: no request is named twice, and nothing is read after it
+        if (ev[EV_REQ] != 0u64 && ev[EV_REQ] <= before) { return 18u64 }
+        return if (i * X_WORDS + X_WORDS == x.len && at + r == b.len
+            && pgwire_wait(st) == WAIT_NOTHING &&
+            pgwire_error(st) == E_ENDED) { 0u64 } else { 19u64 }
+      }
+      if (ev[EV_REQ] != 0u64) {
+        over = 0u64
+        if (ev[EV_REQ] != before + 1u64) { place = 0u64 }
+        before = if (ev[EV_DONE] == 1u64) { ev[EV_REQ] } else { ev[EV_REQ] - 1u64 }
+        val kind = ev[EV_KIND]
+        if (ev[EV_DONE] == 1u64) {
+          place = 0u64
+        } else if (kind == MSG_PARSED || kind == MSG_BOUND || kind == MSG_CLOSED
+            || kind == MSG_NO_DATA) {
+          place = place + 1u64
+        } else if (place < reqs[before].len) {
+          // a RowDescription answers a Describe, not a Query; the others an Execute
+          val c = reqs[before][place]
+          if ((kind == MSG_FIELDS && (c == 83u8 || c == 68u8)) || (c == 69u8 &&
+              (kind == MSG_COMPLETE || kind == MSG_EMPTY || kind == MSG_SUSPENDED))) { place = place + 1u64 }
+        }
+      }
+      if (ev[EV_KIND] == MSG_READY) {
+        closed = closed + ev[EV_C]
+        // a skipped request that held the Sync is counted by its skipping, not again
+        if (ev[EV_C] == 0u64 || ev[EV_B] + ev[EV_C] <= ev[EV_REQ]) { closed = closed + 1u64 }
+      } else if (ev[EV_DONE] == 1u64) {
+        closed = closed + 1u64
+        if (ev[EV_KIND] == MSG_ERROR) { over = 1u64 }
+      }
+      at = at + r
+      i = i + 1u64
+    }
+  }
+  if (at != b.len) { return 11u64 }
+  if (closed != reqs.len || pgwire_pending(st) != 0u64) { return 12u64 }
+  0u64
+}
+
+// Reads b, whose bytes may be anything, until it ends or an error. 0, or a failed check.
+partial fun survive(b: &Bytes, reqs: &Buf<Bytes>, s: &mut U64, errors: &mut U64): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 32> = [0; 32]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 4> = [0; 4]
+  if (!start(st, q, ev, cols)) { return 1u64 }
+  var at = 0u64
+  var sent = 0u64
+  var newest = 0u64                                // the request of the last reply
+  while (true) {
+    while (sent < reqs.len && pgwire_queued(st) + 1u64 < CAP) {
+      if (announce(st, q, reqs, sent) != 0u64) { return 2u64 }
+      sent = sent + 1u64
+    }
+    cols.fill(0u64)
+    val r = pgwire_next(st, q, b, at, b.len, ev, cols)
+    if (r == 0u64) { return if (at + ev[EV_A] > b.len) { 0u64 } else { 3u64 } }
+    if (r >= PGWIRE_ERR) {
+      errors = errors + 1u64
+      if (pgwire_error(st) != r) { return 4u64 }
+      return if (pgwire_next(st, q, b, 0u64, b.len, ev, cols) == r) { 0u64 } else { 5u64 }
+    }
+    if (r < 5u64 || r > b.len - at) { return 6u64 }
+    if (ev[EV_AT] != at + 5u64 || ev[EV_LEN] != r - 5u64) { return 7u64 }
+    if (ev[EV_KIND] == MSG_ROW) {
+      for (k in 0u64 until 2u64) {
+        if (k < ev[EV_A] && (cols[2u64 * k] < at || cols[2u64 * k] > at + r
+            ||
+            (cols[2u64 * k + 1u64] != NULL_LEN && cols[2u64 * k + 1u64] > at + r - cols[2u64 * k]))) { return 8u64 }
+      }
+    }
+    if (ev[EV_REQ] != 0u64) {
+      if (ev[EV_REQ] < newest || ev[EV_REQ] > sent) { return 9u64 }
+      newest = ev[EV_REQ]
+    }
+    if (pgwire_queued(st) > CAP || pgwire_pending(st) > pgwire_queued(st)) { return 10u64 }
+    at = at + r
+    if (pgwire_error(st) != 0u64) { return 0u64 }
+  }
+  0u64
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val rounds = if (args.len() > 0u64) { num(args.bytes(0u64)) } else { 2000u64 }
+  var s = if (args.len() > 1u64) { num(args.bytes(1u64)) } else { 1u64 }
+  var messages = 0u64
+  var skips = 0u64
+  var errors = 0u64
+  var mutants = 0u64
+  var fatals = 0u64
+  var held = 0u64                                  // waits for a Flush inside a request
+  for (round in 0u64 until rounds) {
+    val mode = round % 2u64
+    val fail = (round / 2u64 % 4u64) * 8u64        // 0, 8, 16 or 24 errors in a hundred steps
+    var reqs = Buf<Bytes>()
+    val n = below(s, 60u64) + 1u64
+    var since = 0u64
+    val every = below(s, 40u64) + 1u64
+    for (i in 0u64 until n) {
+      // `batch`: a Sync after `every` requests or so, and before the queue has no room for it
+      val final = below(s, every) == 0u64
+      if (since + 1u64 == CAP) { reqs.push(b"Y") } else { reqs.push(steps(s, mode, final)) }
+      val k = reqs[i].len
+      since = if (reqs[i][k - 1u64] == 89u8) { 0u64 } else { since + 1u64 }
+    }
+    reqs.push(b"Y")                                 // a Sync alone
+    var b = Bytes()
+    var x = Buf<U64>()
+    val end = if (below(s, 4u64) == 0u64) { below(s, 4u64 * n) } else { PGWIRE_ERR }
+    serve(b, x, s, reqs, fail, end)
+    if (end != PGWIRE_ERR && x[x.len - X_WORDS + X_KIND] == 69u64) { fatals = fatals + 1u64 }
+    val r = follow(b, x, reqs, s, held)
+    if (r != 0u64) {
+      out.println("FAIL  round $round: check $r")
+      return 1u8
+    }
+    messages = messages + x.len / X_WORDS
+    for (i in 0u64 until x.len / X_WORDS) { skips = skips + x[i * X_WORDS + X_SKIPPED] }
+    for (m in 0u64 until 8u64) {
+      var c = Bytes()
+      c.append(b)
+      val hits = below(s, 3u64) + 1u64
+      for (h in 0u64 until hits) {
+        val k = below(s, c.len)
+        val how = below(s, 3u64)
+        c[k] = if (how == 0u64) { rand(s).truncU8() } else if (how == 1u64) { c[k] ^ (1u8 << below(
+          s,
+          8u64
+        ).truncU8()) } else { 0u8 }
+      }
+      if (below(s, 4u64) == 0u64) { c.truncate(below(s, c.len) + 1u64) }
+      val w = survive(c, reqs, s, errors)
+      if (w != 0u64) {
+        out.println("FAIL  round $round, changed bytes: check $w")
+        return 1u8
+      }
+      mutants = mutants + 1u64
+    }
+  }
+  if (skips == 0u64 || errors == 0u64 || fatals == 0u64 || held == 0u64) {
+    out.println("FAIL  nothing was skipped, refused, ended or held")
+    return 1u8
+  }
+  out.println("$rounds rounds: $messages messages told apart, $skips requests skipped, $fatals sessions ended; $mutants changed streams, $errors refused")
+  0u8
+}

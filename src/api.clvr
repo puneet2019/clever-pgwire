@@ -1,0 +1,325 @@
+package pgwire
+
+// The exports: the client's side of PostgreSQL's frontend/backend protocol 3.0 as a sans-I/O
+// engine. The caller owns all memory (a connection is st, 24 words, and q, the reply queue, a
+// power of two of words) and moves the bytes: what the server sends goes through pgwire_next
+// one message at a time, what the pgwire_put_* writers make is announced to pgwire_track and
+// then sent. Every export is @noabort(strict): no input, buffer contents or call sequence
+// makes it trap, allocate, recurse or call the host.
+//
+// A result at or above PGWIRE_ERR (2^64 - 256) is an error (layout.clvr). A buffer that is
+// written must not overlap one that is read.
+
+// ---- a connection ---------------------------------------------------------------------------
+
+// A new connection, its startup message about to be sent. q has 2 to 2^32 words, a power of
+// two: the requests that can wait for replies at once. accept: the ways to authenticate the
+// caller agrees to, ACCEPT_* bits, at least one; a server that asks for another, or says
+// AuthenticationOk without having finished one of them, is refused (E_AUTH). There is no
+// default: ACCEPT_NONE lets any server in that asks for nothing. ACCEPT_GSS and ACCEPT_SSPI let
+// one in that asks and then does not go on: before you use the session, your own context must
+// be complete, with mutual authentication (docs/DESIGN.md "Authentication"). A message's length field may
+// say at most early_limit up to AuthenticationOk (0: 30000) and at most limit after it (0:
+// 2^30); both at least 1024 and at most 2^31 - 1. 0, or E_ARG with st zeroed.
+@noabort(strict)
+export fun pgwire_init(st: &mut Array<U64, 24>, q: &mut Slice<U64>, accept: U64, early_limit: U64,
+  limit: U64): U64 = initState(st, q, accept, early_limit, limit)
+
+// Reads the message at buf[at, end): its size, and the event it is in ev (docs/DESIGN.md
+// "Events"); the next message starts that many bytes on. 0 when the message is not complete:
+// ev's EV_KIND is 0 and EV_A the bytes it needs from `at` on. For a DataRow cols[2 i] and
+// cols[2 i + 1] are the offset and length of column i in buf (NULL_LEN: NULL), as far as cols
+// reaches. An error but E_ARG ends the connection: every later call gives the same error.
+@noabort(strict)
+export fun pgwire_next(st: &mut Array<U64, 24>, q: &mut Slice<U64>, buf: &Bytes, at: U64, end: U64,
+  ev: &mut Array<U64, 12>, cols: &mut Slice<U64>): U64 = nextMessage(st, q, buf, at, end, ev, cols)
+
+// Reads the DataRows of exactly `width` columns that follow one another at buf[at, end), for the
+// request at the head of the queue, as many as spans has room for: the bytes of them, 0 for
+// none. It stops before anything else and does not judge it: a message that is not whole, a row
+// of another width, a row that breaks its format or the limit, an ErrorResponse, a
+// CommandComplete, a row when no row can come. The next pgwire_next, at the new offset, says
+// what is there: 0 and EV_A for part of a message, the event, or the error. Each row is taken
+// exactly when pgwire_next would give it as a DataRow, so n rows by one call and n calls of
+// pgwire_next leave the same state; st and q are only read, and nothing here ends the
+// connection. A result above 0 sets ev: EV_KIND MSG_ROW, EV_REQ the request, EV_DONE 0, EV_AT
+// and EV_LEN the bytes read, EV_A the width, EV_B the number of rows, EV_C 0, the other words as
+// they were; a result of 0 leaves ev alone. Column c of row r (from 0) is at spans[2 (r * width
+// + c)]: the offset of its value from `at` (add `at` to index buf), then its length, NULL_SPAN for
+// NULL (an empty value has length 0). Test for NULL_SPAN before a length goes to an accessor: they
+// know NULL as NULL_LEN, and an int4 of NULL_SPAN is E_WIDTH. Call it from one place: it is fast
+// only when inlined (docs/DESIGN.md "Many rows"). A row takes 2 * width words, and no other word
+// of spans is written. Width 0 has no spans, takes any number of rows and counts them. A width
+// over 65535, a row that ends 2^32 or more bytes from `at` (no first row does), and anything the
+// call is not given right (see pgwire_next's E_ARG and E_STATE) are 0 rows.
+@noabort(strict)
+export fun pgwire_rows(st: &Array<U64, 24>, q: &Slice<U64>, buf: &Bytes, at: U64, end: U64,
+  ev: &mut Array<U64, 12>, spans: &mut Slice<U32>, width: U64): U64 =
+  nextRows(st, q, buf, at, end, ev, spans, width)
+
+// Announces the messages at out[at, end), whole ones about to be sent, as one request; its
+// number, which the events of its replies carry (1, 2, 3, ..), or 0 when nothing in it has a
+// reply (only Flush). At most 12 messages with a reply, a Sync or a Query only as the last of
+// them. E_FULL when the queue has no room: do not send them, read replies. The last free word
+// is kept for a request with a Sync, so after a request without one a Sync still fits. E_STATE
+// before the first ReadyForQuery. An error of this call queues nothing and ends nothing.
+@noabort(strict)
+export fun pgwire_track(st: &mut Array<U64, 24>, q: &mut Slice<U64>, out: &Bytes, at: U64,
+  end: U64): U64 = trackRequest(st, q, out, at, end)
+
+// The requests that are still owed a reply. One leaves when an event says EV_DONE 1 for it, or,
+// skipped, when the Sync that ends the skipping has its first reply.
+@noabort(strict)
+export fun pgwire_pending(st: &Array<U64, 24>): U64 = st[ST_TAIL] -% st[ST_HEAD] -% st[ST_OVER]
+
+// The words of q in use. One more than pgwire_pending after a request without a Sync failed: it
+// is over, but its word stays until the ReadyForQuery of the next Sync.
+@noabort(strict)
+export fun pgwire_queued(st: &Array<U64, 24>): U64 = st[ST_TAIL] -% st[ST_HEAD]
+
+// What to do for the next reply. WAIT_REPLY: receive, it is on its way. WAIT_SYNC: a request
+// failed and no Sync is queued after it; the server discards everything else, so send one.
+// WAIT_FLUSH: neither Sync, Query nor Flush was announced after the oldest message without its
+// reply, and the server may keep that reply until one is sent. WAIT_NOTHING: no reply is owed, or the connection has
+// ended. Before the first ReadyForQuery: WAIT_REPLY, but an Authentication request wants an
+// answer first. Notices and the like may come at any time and do not count.
+@noabort(strict)
+export fun pgwire_wait(st: &Array<U64, 24>): U64 =
+  if (st[ST_MAGIC] != ST_MAGIC_V || st[ST_ERR] != 0u64) {
+    WAIT_NOTHING
+  } else if (st[ST_PHASE] != PH_READY) {
+    WAIT_REPLY
+  } else {
+    waitOf(
+      st[ST_HEAD],
+      st[ST_TAIL],
+      st[ST_OVER],
+      st[ST_PLACE],
+      st[ST_SYNCED],
+      st[ST_FLUSHED],
+      st[ST_FLUSHED_AT]
+    )
+  }
+
+// 0, or the error that ended the connection (E_ENDED: the server's own last message); E_STATE
+// when st is not a connection.
+@noabort(strict)
+export fun pgwire_error(st: &Array<U64, 24>): U64 =
+  if (st[ST_MAGIC] != ST_MAGIC_V) { E_STATE } else { st[ST_ERR] }
+
+// The transaction status of the last ReadyForQuery: 73 (I, idle), 84 (T, in a transaction
+// block), 69 (E, in a failed one); 0 before the first.
+@noabort(strict)
+export fun pgwire_status(st: &Array<U64, 24>): U64 = st[ST_STATUS]
+
+// The server's answer to SSLRequest at buf[at, end): 1 (S: start TLS now), 2 (N: no TLS), 0
+// when it is not there yet. `end` must be the end of everything received so far: bytes behind
+// the S came in the clear, and whoever sent them wants them taken for the server's after the
+// handshake. The library can only refuse what it is shown. (A caller that receives exactly one
+// byte leaves them to its TLS layer, which refuses them.) E_REFUSED for an ErrorResponse:
+// close, and do not show its text. E_UNEXPECTED for anything else, such bytes included: close.
+@noabort(strict)
+export fun pgwire_ssl_answer(buf: &Bytes, at: U64, end: U64): U64 = sslAnswer(buf, at, end)
+
+// ---- parts of a message ---------------------------------------------------------------------
+
+// The field description at `at` of a RowDescription whose body ends at `end`, into f (FIELD_*);
+// the offset of the next one. The first is at EV_AT + 2, the body ends at EV_AT + EV_LEN.
+@noabort(strict)
+export fun pgwire_field(buf: &Bytes, at: U64, end: U64, f: &mut Array<U64, 8>): U64 =
+  fieldAt(buf, at, end, f)
+
+// The type OID of parameter i (from 0) of a ParameterDescription whose body is at `at`, len
+// bytes; E_NULL when it has no such parameter.
+@noabort(strict)
+export fun pgwire_param_type(buf: &Bytes, at: U64, len: U64, i: U64): U64 =
+  if (at > buf.len || len > buf.len - at) {
+    E_ARG
+  } else if (len < 2u64 || i >= (len -% 2u64) >> 2u64) {
+    E_NULL
+  } else {
+    rd32(buf, at +% 2u64 +% 4u64 *% i)
+  }
+
+// v = the offset and length of the field `code` (its letter: 83 S severity, 67 C SQLSTATE, 77 M
+// message, 68 D detail, ..: documentation, 53.8) of an ErrorResponse or NoticeResponse whose
+// body is at `at`, len bytes. 0; E_NULL when it has no such field.
+@noabort(strict)
+export fun pgwire_error_field(buf: &Bytes, at: U64, len: U64, code: U64,
+  v: &mut Array<U64, 2>): U64 = errorField(buf, at, len, code, v)
+
+// v = the offset and length of the String at `at` that ends before `end`; the offset after its
+// zero byte, or E_NULL. For the mechanisms of AuthenticationSASL: from EV_B while the result is
+// below EV_B + EV_C.
+@noabort(strict)
+export fun pgwire_string(buf: &Bytes, at: U64, end: U64, v: &mut Array<U64, 2>): U64 =
+  stringAt(buf, at, end, v)
+
+// ---- the value of a column ------------------------------------------------------------------
+
+// v = the value of the column at buf[at, at + len), a span of pgwire_next, in the binary
+// format. 0; E_NULL for NULL; E_WIDTH when len is not the type's; E_ARG for a span outside
+// buf. v is written only with 0.
+@noabort(strict)
+export fun pgwire_int2(buf: &Bytes, at: U64, len: U64, v: &mut Array<I64, 1>): U64 =
+  readInt(buf, at, len, 2u64, v)
+
+@noabort(strict)
+export fun pgwire_int4(buf: &Bytes, at: U64, len: U64, v: &mut Array<I64, 1>): U64 =
+  readInt(buf, at, len, 4u64, v)
+
+@noabort(strict)
+export fun pgwire_int8(buf: &Bytes, at: U64, len: U64, v: &mut Array<I64, 1>): U64 =
+  readInt(buf, at, len, 8u64, v)
+
+// v = 0 or 1; E_VALUE for a byte that is neither.
+@noabort(strict)
+export fun pgwire_bool(buf: &Bytes, at: U64, len: U64, v: &mut Array<I64, 1>): U64 =
+  readBool(buf, at, len, v)
+
+// v = the IEEE 754 bits of a float4 or a float8 (CleverLang callers: pgwire_float4 and
+// pgwire_float8 in value.clvr give the number).
+@noabort(strict)
+export fun pgwire_float4_bits(buf: &Bytes, at: U64, len: U64, v: &mut Array<U64, 1>): U64 =
+  readBits(buf, at, len, 4u64, v)
+
+@noabort(strict)
+export fun pgwire_float8_bits(buf: &Bytes, at: U64, len: U64, v: &mut Array<U64, 1>): U64 =
+  readBits(buf, at, len, 8u64, v)
+
+// Copies the column's bytes to out; their number, E_NULL, E_ARG or E_SPACE. A caller that only
+// reads the text uses buf[at, at + len) as it is.
+@noabort(strict)
+export fun pgwire_text(buf: &Bytes, at: U64, len: U64, out: &mut Bytes): U64 =
+  readText(buf, at, len, out)
+
+// ---- messages to send -----------------------------------------------------------------------
+//
+// Each writes one message at out[at ..] and gives the position after it. An error passes
+// through as `at`, so the last result of a chain of calls tells for all of them, and writes
+// nothing: E_SPACE, E_NUL (a zero byte in a name or a query), E_LONG (longer than the server
+// reads, SEND_*), E_ARG.
+
+// StartupMessage, protocol 3.0. database: empty for the server's default, the user's name.
+// options: more parameters, each a name and a value with a zero byte after both; E_ARG when one
+// is named user or database, for the server would take it instead of the argument.
+@noabort(strict)
+export fun pgwire_put_startup(out: &mut Bytes, at: U64, user: &Bytes, database: &Bytes,
+  options: &Bytes): U64 = writeStartup(out, at, user, database, options)
+
+// SSLRequest: before the startup message; pgwire_ssl_answer reads the answer.
+@noabort(strict)
+export fun pgwire_put_ssl_request(out: &mut Bytes, at: U64): U64 = writeSslRequest(out, at)
+
+// CancelRequest, for a connection of its own: the process ID and the 4 key bytes of the
+// session's BackendKeyData.
+@noabort(strict)
+export fun pgwire_put_cancel(out: &mut Bytes, at: U64, pid: U64, key: &Bytes): U64 =
+  writeCancel(out, at, pid, key)
+
+// SASLInitialResponse: the mechanism chosen and, when has_answer is 1 and not 0, its first
+// message.
+@noabort(strict)
+export fun pgwire_put_sasl_initial(out: &mut Bytes, at: U64, mechanism: &Bytes, answer: &Bytes,
+  has_answer: U64): U64 = writeSaslInitial(out, at, mechanism, answer, has_answer)
+
+// SASLResponse
+@noabort(strict)
+export fun pgwire_put_sasl_response(out: &mut Bytes, at: U64, answer: &Bytes): U64 =
+  writeAnswer(out, at, answer, SEND_SASL)
+
+// GSSResponse: a token for AUTH_GSS, AUTH_GSS_CONTINUE or AUTH_SSPI.
+@noabort(strict)
+export fun pgwire_put_gss_response(out: &mut Bytes, at: U64, token: &Bytes): U64 =
+  writeAnswer(out, at, token, SEND_PASSWORD)
+
+// PasswordMessage: for AUTH_CLEARTEXT the password as it is, readable by anyone on the way and
+// by the server; for AUTH_MD5 `md5` and 32 hex digits, which the caller computes. The server
+// can ask for either only if pgwire_init was given ACCEPT_PASSWORD or ACCEPT_MD5. An empty
+// password is E_ARG: the server refuses it.
+@noabort(strict)
+export fun pgwire_put_password(out: &mut Bytes, at: U64, password: &Bytes): U64 =
+  writePassword(out, at, password)
+
+// Query: the simple protocol, one or more statements.
+@noabort(strict)
+export fun pgwire_put_query(out: &mut Bytes, at: U64, sql: &Bytes): U64 =
+  writeString(out, at, 81u64, sql, SEND_LONG)
+
+// Parse: sql as the statement `name` (empty: the unnamed one); types: the OIDs of the first
+// parameters, 0 for one the server is to infer.
+@noabort(strict)
+export fun pgwire_put_parse(out: &mut Bytes, at: U64, name: &Bytes, sql: &Bytes,
+  types: &Slice<U32>): U64 = writeParse(out, at, name, sql, types)
+
+// Bind: the statement `name` to `portal` with `count` parameters, `values` as the
+// pgwire_param_* writers made them, one after the other. formats: no code (all text), one for
+// all, or one for each parameter (0 text, 1 binary); results: the same for the columns.
+@noabort(strict)
+export fun pgwire_put_bind(out: &mut Bytes, at: U64, portal: &Bytes, name: &Bytes,
+  formats: &Slice<U16>, values: &Bytes, count: U64, results: &Slice<U16>): U64 =
+  writeBind(out, at, portal, name, formats, values, count, results)
+
+// Describe: the statement (kind OF_STATEMENT) or the portal (OF_PORTAL) `name`.
+@noabort(strict)
+export fun pgwire_put_describe(out: &mut Bytes, at: U64, kind: U64, name: &Bytes): U64 =
+  writeNamed(out, at, 68u64, kind, name)
+
+// Close: the statement (kind OF_STATEMENT) or the portal (OF_PORTAL) `name`.
+@noabort(strict)
+export fun pgwire_put_close(out: &mut Bytes, at: U64, kind: U64, name: &Bytes): U64 =
+  writeNamed(out, at, 67u64, kind, name)
+
+// Execute: at most max_rows rows (0: all).
+@noabort(strict)
+export fun pgwire_put_execute(out: &mut Bytes, at: U64, portal: &Bytes, max_rows: U64): U64 =
+  writeExecute(out, at, portal, max_rows)
+
+@noabort(strict)
+export fun pgwire_put_sync(out: &mut Bytes, at: U64): U64 = writeBare(out, at, 83u64)
+
+@noabort(strict)
+export fun pgwire_put_flush(out: &mut Bytes, at: U64): U64 = writeBare(out, at, 72u64)
+
+// Terminate: the last message; close the connection after sending it.
+@noabort(strict)
+export fun pgwire_put_terminate(out: &mut Bytes, at: U64): U64 = writeBare(out, at, 88u64)
+
+// ---- parameter values for a Bind ------------------------------------------------------------
+//
+// Each writes one value at out[at ..] and gives the position after it, as the pgwire_put_*
+// writers do.
+
+@noabort(strict)
+export fun pgwire_param_null(out: &mut Bytes, at: U64): U64 = putNull(out, at)
+
+@noabort(strict)
+export fun pgwire_param_int2(out: &mut Bytes, at: U64, v: I16): U64 =
+  putNumber(out, at, v.truncU16().toU64(), 2u64)
+
+@noabort(strict)
+export fun pgwire_param_int4(out: &mut Bytes, at: U64, v: I32): U64 =
+  putNumber(out, at, v.truncU32().toU64(), 4u64)
+
+@noabort(strict)
+export fun pgwire_param_int8(out: &mut Bytes, at: U64, v: I64): U64 =
+  putNumber(out, at, v.truncU64(), 8u64)
+
+// v: 0 or 1; else E_VALUE.
+@noabort(strict)
+export fun pgwire_param_bool(out: &mut Bytes, at: U64, v: U64): U64 =
+  if (!isErr(at) && v > 1u64) { E_VALUE } else { putNumber(out, at, v, 1u64) }
+
+// A float4 or a float8 by its IEEE 754 bits (CleverLang callers: pgwire_param_float4 and
+// pgwire_param_float8 in value.clvr take the number).
+@noabort(strict)
+export fun pgwire_param_float4_bits(out: &mut Bytes, at: U64, bits: U32): U64 =
+  putNumber(out, at, bits.toU64(), 4u64)
+
+@noabort(strict)
+export fun pgwire_param_float8_bits(out: &mut Bytes, at: U64, bits: U64): U64 =
+  putNumber(out, at, bits, 8u64)
+
+// A text value, or the binary form of any other type.
+@noabort(strict)
+export fun pgwire_param_bytes(out: &mut Bytes, at: U64, v: &Bytes): U64 = putValue(out, at, v)

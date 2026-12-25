@@ -1,0 +1,16 @@
+clever-pgwire, the client side of the PostgreSQL frontend/backend protocol for CleverLang (package `pgwire`)
+
+Licensed under the Apache License, Version 2.0, with LLVM Exceptions
+(SPDX: Apache-2.0 WITH LLVM-exception). See LICENSE. The license applies to every
+version of this repository, including every commit made before LICENSE was added.
+
+Third-party material
+--------------------
+The guarded byte access of src/layout.clvr (rd8, wr8, copyIn) is clever-x509's:
+  github.com/cleverlang/clever-libs, crypto/x509/src/layout.clvr, commit bad5ac5e
+  (Apache-2.0 WITH LLVM-exception; Copyright 2026 betterclever).
+The tool scripts tools/clever.sh, tools/heavy.sh and tools/prove.sh are clever-libs' (tools/heavy.sh
+and tools/prove.sh unchanged), and tools/dist.sh is adapted from its dist.sh:
+  github.com/cleverlang/clever-libs, codecs/zstd/tools/, commit bad5ac5e
+  (Apache-2.0 WITH LLVM-exception; Copyright 2026 betterclever).
+tools/vacuity.sh is clever-sasl's, unchanged (Apache-2.0 WITH LLVM-exception).

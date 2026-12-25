@@ -1,0 +1,141 @@
+package unit
+
+import pgwire.*
+
+// A user of the pgwire package's whole public surface: clever.lock pins the trust surface
+// (code and spec hashes, laws and their status, intrinsics) of every definition these
+// reach, so a change to any of them shows up as a lock difference (tests/run.sh).
+
+fun connection(
+  st: &mut Array<U64, 24>,
+  q: &mut Slice<U64>,
+  accept: U64,
+  early_limit: U64,
+  limit: U64,
+  buf: &Bytes,
+  at: U64,
+  end: U64,
+  ev: &mut Array<U64, 12>,
+  cols: &mut Slice<U64>,
+  out: &Bytes,
+  st1: &Array<U64, 24>,
+  q1: &Slice<U64>,
+  spans: &mut Slice<U32>,
+  width: U64
+): U64 {
+  var r = 0u64
+  r = r ^ pgwire_init(st, q, accept, early_limit, limit)
+  r = r ^ pgwire_next(st, q, buf, at, end, ev, cols)
+  r = r ^ pgwire_rows(st1, q1, buf, at, end, ev, spans, width)
+  r = r ^ pgwire_track(st, q, out, at, end)
+  r = r ^ pgwire_pending(st1)
+  r = r ^ pgwire_queued(st1)
+  r = r ^ pgwire_wait(st1)
+  r = r ^ pgwire_error(st1)
+  r = r ^ pgwire_status(st1)
+  r = r ^ pgwire_ssl_answer(buf, at, end)
+  r
+}
+
+fun read(
+  buf: &Bytes,
+  at: U64,
+  end: U64,
+  f: &mut Array<U64, 8>,
+  len: U64,
+  i: U64,
+  code: U64,
+  v: &mut Array<U64, 2>,
+  v1: &mut Array<I64, 1>,
+  v2: &mut Array<U64, 1>,
+  out: &mut Bytes,
+  v3: &mut Array<F32, 1>,
+  v4: &mut Array<F64, 1>
+): U64 {
+  var r = 0u64
+  r = r ^ pgwire_field(buf, at, end, f)
+  r = r ^ pgwire_param_type(buf, at, len, i)
+  r = r ^ pgwire_error_field(buf, at, len, code, v)
+  r = r ^ pgwire_string(buf, at, end, v)
+  r = r ^ pgwire_int2(buf, at, len, v1)
+  r = r ^ pgwire_int4(buf, at, len, v1)
+  r = r ^ pgwire_int8(buf, at, len, v1)
+  r = r ^ pgwire_bool(buf, at, len, v1)
+  r = r ^ pgwire_float4_bits(buf, at, len, v2)
+  r = r ^ pgwire_float8_bits(buf, at, len, v2)
+  r = r ^ pgwire_text(buf, at, len, out)
+  r = r ^ pgwire_float4(buf, at, len, v3)
+  r = r ^ pgwire_float8(buf, at, len, v4)
+  r
+}
+
+fun write(
+  out: &mut Bytes,
+  at: U64,
+  user: &Bytes,
+  database: &Bytes,
+  options: &Bytes,
+  pid: U64,
+  key: &Bytes,
+  mechanism: &Bytes,
+  answer: &Bytes,
+  has_answer: U64,
+  token: &Bytes,
+  password: &Bytes,
+  sql: &Bytes,
+  name: &Bytes,
+  types: &Slice<U32>,
+  portal: &Bytes,
+  formats: &Slice<U16>,
+  values: &Bytes,
+  count: U64,
+  results: &Slice<U16>,
+  kind: U64,
+  max_rows: U64
+): U64 {
+  var r = 0u64
+  r = r ^ pgwire_put_startup(out, at, user, database, options)
+  r = r ^ pgwire_put_ssl_request(out, at)
+  r = r ^ pgwire_put_cancel(out, at, pid, key)
+  r = r ^ pgwire_put_sasl_initial(out, at, mechanism, answer, has_answer)
+  r = r ^ pgwire_put_sasl_response(out, at, answer)
+  r = r ^ pgwire_put_gss_response(out, at, token)
+  r = r ^ pgwire_put_password(out, at, password)
+  r = r ^ pgwire_put_query(out, at, sql)
+  r = r ^ pgwire_put_parse(out, at, name, sql, types)
+  r = r ^ pgwire_put_bind(out, at, portal, name, formats, values, count, results)
+  r = r ^ pgwire_put_describe(out, at, kind, name)
+  r = r ^ pgwire_put_close(out, at, kind, name)
+  r = r ^ pgwire_put_execute(out, at, portal, max_rows)
+  r = r ^ pgwire_put_sync(out, at)
+  r = r ^ pgwire_put_flush(out, at)
+  r = r ^ pgwire_put_terminate(out, at)
+  r
+}
+
+fun values(
+  out: &mut Bytes,
+  at: U64,
+  v: I16,
+  v1: I32,
+  v2: I64,
+  v3: U64,
+  bits: U32,
+  bits1: U64,
+  v4: &Bytes,
+  v5: F32,
+  v6: F64
+): U64 {
+  var r = 0u64
+  r = r ^ pgwire_param_null(out, at)
+  r = r ^ pgwire_param_int2(out, at, v)
+  r = r ^ pgwire_param_int4(out, at, v1)
+  r = r ^ pgwire_param_int8(out, at, v2)
+  r = r ^ pgwire_param_bool(out, at, v3)
+  r = r ^ pgwire_param_float4_bits(out, at, bits)
+  r = r ^ pgwire_param_float8_bits(out, at, bits1)
+  r = r ^ pgwire_param_bytes(out, at, v4)
+  r = r ^ pgwire_param_float4(out, at, v5)
+  r = r ^ pgwire_param_float8(out, at, v6)
+  r
+}

@@ -1,0 +1,89 @@
+package rowsbench
+
+// DataRow decoding on one core, no socket: 200,000 rows in one buffer, each read with
+// pgwire_next (framing, checks, the reply queue, the column spans) and every column with its
+// accessor. Best of 35 runs; the values are summed and the sum is checked.
+import pgwire.*
+
+const ROWS: U64 = 200000u64
+
+fun narrow(b: &mut Buf<U8>, i: U64) {              // int4
+  b.append(b"D\x00\x00\x00\x0E\x00\x01\x00\x00\x00\x04")
+  b.pushBe32(i.truncU32())
+}
+
+fun wide(b: &mut Buf<U8>, i: U64) {                // int4, int8, text of 16 bytes, NULL, float8
+  b.append(b"D\x00\x00\x00\x3E\x00\x05\x00\x00\x00\x04")
+  b.pushBe32(i.truncU32())
+  b.pushBe32(8u32)
+  b.pushBe64(i)
+  b.pushBe32(16u32)
+  b.append(b"0123456789abcdef")
+  b.append(b"\xFF\xFF\xFF\xFF\x00\x00\x00\x08\x3F\xF0\x00\x00\x00\x00\x00\x00")
+}
+
+// Reads every row; the sum of what was read, or 0 when a row was refused.
+partial fun read(b: &Bytes, five: Bool): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var c: Array<U64, 16> = [0; 16]
+  val z = pgwire_init(st, q, ACCEPT_NONE, 0u64, 0u64)
+  val a = pgwire_next(st, q, b"R\x00\x00\x00\x08\x00\x00\x00\x00", 0u64, 9u64, ev, c)
+  val r = pgwire_next(st, q, b"Z\x00\x00\x00\x05I", 0u64, 6u64, ev, c)
+  if (pgwire_track(
+    st,
+    q,
+    b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00",
+    0u64,
+    10u64
+  ) != 1u64) { return 0u64 }
+  var at = 0u64
+  var sum = 0u64
+  var i: Array<I64, 1> = [0; 1]
+  var f: Array<F64, 1> = [0.0f64]
+  while (at < b.len) {
+    val n = pgwire_next(st, q, b, at, b.len, ev, c)
+    if (n == 0u64 || n >= PGWIRE_ERR) { return 0u64 }
+    if (pgwire_int4(b, c[0], c[1], i) != 0u64) { return 0u64 }
+    sum = sum +% i[0].truncU64()
+    if (five) {
+      if (pgwire_int8(
+        b,
+        c[2],
+        c[3],
+        i
+      ) != 0u64 || c[5] != 16u64 || c[7] != NULL_LEN) { return 0u64 }
+      if (pgwire_float8(b, c[8], c[9], f) != 0u64 || f[0] != 1.0f64) { return 0u64 }
+      sum = sum +% i[0].truncU64()
+    }
+    at = at + n
+  }
+  sum
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  for (k in 0u64 until 2u64) {
+    val five = k == 1u64
+    var b = Bytes()
+    for (i in 1u64 until ROWS + 1u64) { if (five) { wide(b, i) } else { narrow(b, i) } }
+    val want = ROWS * (ROWS + 1u64) / 2u64 * (k + 1u64)
+    var best = 0xFFFF_FFFF_FFFFu64
+    for (run in 0u64 until 35u64) {
+      val t0 = clock.now()
+      val got = read(b, five)
+      val dt = clock.now() - t0
+      if (got != want) {
+        out.println("FAIL  sum $got, not $want")
+        return 1u8
+      }
+      if (dt < best) { best = dt }
+    }
+    val size = b.len / ROWS
+    val ps = best * 1000u64 / ROWS
+    val mb = b.len * 1000u64 / best
+    out.println("rows of $size bytes, ${if (five) { 5u64 } else { 1u64 }} columns: $ps ps a row, $mb MB/s")
+  }
+  0u8
+}

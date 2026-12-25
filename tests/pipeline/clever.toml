@@ -1,0 +1,9 @@
+[package]
+name = "pipelinetest"
+
+[deps]
+pgwire = { path = "../.." }
+
+[[bin]]
+name = "pipelinetest"
+entry = "main.clvr"

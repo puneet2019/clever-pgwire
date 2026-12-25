@@ -1,0 +1,6 @@
+[registry]
+name = "pgwire"
+version = "0.1.0"
+description = "The client side of the PostgreSQL protocol 3.0 in pure CleverLang: sans-I/O, no copies, replies matched to requests in pipelines and batches; @noabort(strict) exports"
+license = "Apache-2.0 WITH LLVM-exception"
+keywords = ["pgwire", "postgresql", "protocol", "pipeline", "database"]

@@ -1,0 +1,3 @@
+# Laws that are tested, not proven (tests/run.sh runs `clever test` on each; README.md, "Architecture and verified invariants").
+# FILE LAW
+src/laws.clvr poison_example (one concrete call; simp does not evaluate the array writes)

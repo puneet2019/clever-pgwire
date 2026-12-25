@@ -1,0 +1,197 @@
+package pgwire
+
+// Results, error codes, limits, the words of an event, the layout of a connection's state, and
+// guarded byte access. docs/DESIGN.md "Results" and "State".
+//
+// A function that returns a length, an offset or a request number returns an error as a value
+// at or above PGWIRE_ERR = 2^64 - 256: the others are far below. The low byte is the code. A
+// reader that has too few bytes to make progress returns 0 ("give more").
+//
+// rd8, wr8 and copyIn are clever-x509's: an out-of-range read gives 0 and an out-of-range write
+// does nothing, so no access depends for its safety on an earlier check being right. The
+// price: a wrong check reads zeros instead of trapping, so the tests compare every decoded
+// value with the bytes the documentation or the server gives. (From clever-x509.)
+
+// ---- results and error codes ----------------------------------------------------------------
+
+const PGWIRE_ERR: U64 = 0xFFFF_FFFF_FFFF_FF00u64
+const E_ARG: U64 = 0xFFFF_FFFF_FFFF_FF01u64          // a bad argument
+const E_SPACE: U64 = 0xFFFF_FFFF_FFFF_FF02u64        // the output buffer is too small
+const E_FULL: U64 = 0xFFFF_FFFF_FFFF_FF03u64         // the reply queue is full: read replies first
+const E_NUL: U64 = 0xFFFF_FFFF_FFFF_FF04u64          // a zero byte inside a String
+const E_LONG: U64 = 0xFFFF_FFFF_FFFF_FF05u64         // over what a field can say or a server reads
+const E_SIZE: U64 = 0xFFFF_FFFF_FFFF_FF10u64         // a length field below 4 or over the limit
+const E_MALFORMED: U64 = 0xFFFF_FFFF_FFFF_FF11u64    // a body that breaks its message's format
+const E_UNEXPECTED: U64 = 0xFFFF_FFFF_FFFF_FF12u64   // a message that does not fit here
+const E_UNSUPPORTED: U64 = 0xFFFF_FFFF_FFFF_FF13u64  // COPY, a function call, an auth code not spoken
+const E_REFUSED: U64 = 0xFFFF_FFFF_FFFF_FF14u64      // an ErrorResponse to SSLRequest
+const E_AUTH: U64 = 0xFFFF_FFFF_FFFF_FF15u64         // an authentication pgwire_init does not accept
+const E_NULL: U64 = 0xFFFF_FFFF_FFFF_FF18u64         // SQL NULL, or a field that is not there
+const E_WIDTH: U64 = 0xFFFF_FFFF_FFFF_FF19u64        // a value whose length is not its type's
+const E_VALUE: U64 = 0xFFFF_FFFF_FFFF_FF1Au64        // a bool that is neither 0 nor 1
+const E_STATE: U64 = 0xFFFF_FFFF_FFFF_FF20u64        // not a state pgwire_init made, or not yet
+const E_ENDED: U64 = 0xFFFF_FFFF_FFFF_FF21u64        // the server ended the session
+
+inline fun isErr(r: U64): Bool = r >= PGWIRE_ERR
+
+// ---- limits ---------------------------------------------------------------------------------
+
+const INT32_MAX: U64 = 0x7FFF_FFFFu64        // the largest length an Int32 can say
+const LIMIT_EARLY: U64 = 30000u64            // the default limit up to AuthenticationOk
+const LIMIT_READY: U64 = 0x4000_0000u64      // the default limit after it: 1 GiB
+const LIMIT_MIN: U64 = 1024u64               // the smallest limit pgwire_init takes
+const PARAMS_MAX: U64 = 65535u64             // parameters of a statement: an Int16 count
+const QUEUE_MIN: U64 = 2u64                  // entries of the reply queue
+const QUEUE_MAX: U64 = 0x1_0000_0000u64
+const STEPS_MAX: U64 = 12u64                 // messages with a reply in one request
+
+// The largest length field the server reads (PostgreSQL 17 sources; docs/DESIGN.md "Writing"):
+// over it the server closes the connection without a word.
+const SEND_STARTUP: U64 = 10004u64           // StartupMessage
+const SEND_SHORT: U64 = 10000u64             // Describe, Close, Execute
+const SEND_LONG: U64 = 0x3FFF_FFFEu64        // Query, Parse, Bind
+const SEND_PASSWORD: U64 = 65535u64          // PasswordMessage, GSSResponse
+const SEND_SASL: U64 = 1024u64               // SASLInitialResponse, SASLResponse
+
+// ---- the messages a server sends: the first word of an event --------------------------------
+
+const MSG_NONE: U64 = 0u64                   // no event: the message is not complete
+const MSG_AUTH: U64 = 82u64                  // R  Authentication*
+const MSG_KEY: U64 = 75u64                   // K  BackendKeyData
+const MSG_VERSION: U64 = 118u64              // v  NegotiateProtocolVersion
+const MSG_PARAMETER: U64 = 83u64             // S  ParameterStatus
+const MSG_READY: U64 = 90u64                 // Z  ReadyForQuery
+const MSG_ERROR: U64 = 69u64                 // E  ErrorResponse
+const MSG_NOTICE: U64 = 78u64                // N  NoticeResponse
+const MSG_NOTIFY: U64 = 65u64                // A  NotificationResponse
+const MSG_PARSED: U64 = 49u64                // 1  ParseComplete
+const MSG_BOUND: U64 = 50u64                 // 2  BindComplete
+const MSG_CLOSED: U64 = 51u64                // 3  CloseComplete
+const MSG_PARAMS: U64 = 116u64               // t  ParameterDescription
+const MSG_FIELDS: U64 = 84u64                // T  RowDescription
+const MSG_NO_DATA: U64 = 110u64              // n  NoData
+const MSG_ROW: U64 = 68u64                   // D  DataRow
+const MSG_COMPLETE: U64 = 67u64              // C  CommandComplete
+const MSG_EMPTY: U64 = 73u64                 // I  EmptyQueryResponse
+const MSG_SUSPENDED: U64 = 115u64            // s  PortalSuspended
+const MSG_ROW_PART: U64 = 0x144u64           // reserved, never given: a part of a DataRow
+
+// ---- an event: EV_WORDS words ---------------------------------------------------------------
+
+const EV_WORDS: U64 = 12u64
+const EV_KIND: U64 = 0u64                    // MSG_*
+const EV_REQ: U64 = 1u64                     // the request answered; 0: none
+const EV_DONE: U64 = 2u64                    // 1: no reply to that request is left
+const EV_AT: U64 = 3u64                      // the message's body in the buffer: offset, length
+const EV_LEN: U64 = 4u64
+const EV_A: U64 = 5u64                       // by kind: docs/DESIGN.md "Events"
+const EV_B: U64 = 6u64
+const EV_C: U64 = 7u64
+const EV_STEP: U64 = 8u64                    // MSG_ERROR: the type byte of the message that failed
+const EV_STEP_AT: U64 = 9u64                 // MSG_ERROR: its place among the request's, from 0
+const EV_GROUP: U64 = 10u64                  // MSG_ERROR: the first request of the failed group
+
+const NULL_LEN: U64 = 0xFFFF_FFFF_FFFF_FFFFu64  // the length of a NULL column's span
+
+// ---- Authentication* codes (EV_A of MSG_AUTH) -----------------------------------------------
+
+const AUTH_OK: U64 = 0u64
+const AUTH_CLEARTEXT: U64 = 3u64
+const AUTH_MD5: U64 = 5u64                   // EV_B, EV_C: the 4-byte salt
+const AUTH_GSS: U64 = 7u64
+const AUTH_GSS_CONTINUE: U64 = 8u64
+const AUTH_SSPI: U64 = 9u64
+const AUTH_SASL: U64 = 10u64                 // EV_B, EV_C: the mechanisms' names
+const AUTH_SASL_CONTINUE: U64 = 11u64        // EV_B, EV_C: the server's message
+const AUTH_SASL_FINAL: U64 = 12u64           // EV_B, EV_C: the server's message
+
+// ---- the authentication a caller accepts: the bits of pgwire_init's `accept` -----------------
+
+const ACCEPT_NONE: U64 = 1u64                // AuthenticationOk with nothing asked
+const ACCEPT_PASSWORD: U64 = 2u64            // the password in clear
+const ACCEPT_MD5: U64 = 4u64
+const ACCEPT_GSS: U64 = 8u64                 // GSSAPI: see your own context complete
+const ACCEPT_SSPI: U64 = 16u64               // SSPI: see your own context complete
+const ACCEPT_SASL: U64 = 32u64               // a SASL exchange up to AuthenticationSASLFinal
+
+// ---- what pgwire_wait answers ---------------------------------------------------------------
+
+const WAIT_NOTHING: U64 = 0u64               // no reply is owed
+const WAIT_REPLY: U64 = 1u64                 // a reply is on its way: receive
+const WAIT_FLUSH: U64 = 2u64                 // the server may hold replies back: send Flush or Sync
+const WAIT_SYNC: U64 = 3u64                  // the server discards all but a Sync: send one
+
+// ---- what pgwire_put_describe and pgwire_put_close name ---------------------------------------
+
+const OF_PORTAL: U64 = 80u64                 // P
+const OF_STATEMENT: U64 = 83u64              // S
+
+// ---- a field description: 8 words, from pgwire_field -----------------------------------------
+
+const FIELD_NAME: U64 = 0u64                 // the name in the buffer: offset, length
+const FIELD_NAME_LEN: U64 = 1u64
+const FIELD_TABLE: U64 = 2u64                // the table's OID, or 0
+const FIELD_COLUMN: U64 = 3u64               // the column's number in it, or 0 (signed)
+const FIELD_TYPE: U64 = 4u64                 // the type's OID
+const FIELD_TYPE_LEN: U64 = 5u64             // pg_type.typlen (signed)
+const FIELD_TYPE_MOD: U64 = 6u64             // pg_attribute.atttypmod (signed)
+const FIELD_FORMAT: U64 = 7u64               // 0 text, 1 binary
+
+// ---- the state: ST_WORDS words, the caller's ------------------------------------------------
+
+const ST_WORDS: U64 = 24u64
+internal const ST_MAGIC: U64 = 0u64          // ST_MAGIC_V after pgwire_init
+internal const ST_PHASE: U64 = 1u64          // PH_*
+internal const ST_ERR: U64 = 2u64            // 0, or the error that ended the connection
+internal const ST_AUTH: U64 = 3u64           // the last Authentication* code
+internal const ST_EARLY: U64 = 4u64          // the limit up to AuthenticationOk
+internal const ST_LIMIT: U64 = 5u64          // the limit after it
+internal const ST_CAP: U64 = 6u64            // the queue's entries, a power of two
+internal const ST_HEAD: U64 = 7u64           // the oldest request in the queue
+internal const ST_TAIL: U64 = 8u64           // the number the next request gets
+internal const ST_SKIP_FROM: U64 = 9u64      // requests the server skipped: the first, how many;
+internal const ST_SKIP_N: U64 = 10u64        // reported by the ReadyForQuery that ends the skipping
+internal const ST_STATUS: U64 = 11u64        // the last ReadyForQuery's status byte
+internal const ST_ACCEPT: U64 = 12u64        // ACCEPT_* bits
+internal const ST_GROUP: U64 = 13u64         // the first request since the last ReadyForQuery
+internal const ST_OVER: U64 = 14u64          // 1: the oldest request is reported over, and stays
+internal const ST_SYNCED: U64 = 15u64        // the newest request with a Sync, or 0
+internal const ST_FLUSHED: U64 = 16u64       // the newest Sync, Query or Flush is in it or before it
+internal const ST_FLUSHED_AT: U64 = 17u64    // its messages with a reply up to there
+internal const ST_PLACE: U64 = 18u64         // the oldest request's messages that are answered
+internal const ST_MAGIC_V: U64 = 0x7067_7769_7265_7631u64   // "pgwirev1"
+
+internal const PH_AUTH: U64 = 1u64           // the startup message is out, AuthenticationOk awaited
+internal const PH_STARTING: U64 = 2u64       // authenticated, the first ReadyForQuery awaited
+internal const PH_READY: U64 = 3u64          // requests and replies
+internal const PH_ENDED: U64 = 4u64          // the server ended it, or a protocol error did
+
+// ---- guarded byte access --------------------------------------------------------------------
+
+internal inline fun rd8(b: &Bytes, at: U64): U64 = if (at < b.len) { b[at].toU64() } else { 0u64 }
+internal inline fun wr8(b: &mut Bytes, at: U64, v: U64) { if (at < b.len) { b[at] = v.truncU8() } }
+
+// the big-endian Int16, Int32 and Int64 at `at`; 0 when they are not inside b
+internal inline fun rd16(b: &Bytes, at: U64): U64 =
+  if (at <= b.len && 2u64 <= b.len - at) { b.loadBe16(at).toU64() } else { 0u64 }
+internal inline fun rd32(b: &Bytes, at: U64): U64 =
+  if (at <= b.len && 4u64 <= b.len - at) { b.loadBe32(at).toU64() } else { 0u64 }
+internal inline fun rd64(b: &Bytes, at: U64): U64 =
+  if (at <= b.len && 8u64 <= b.len - at) { b.loadBe64(at) } else { 0u64 }
+
+internal inline fun wr16(b: &mut Bytes, at: U64, v: U64) {
+  if (at <= b.len && 2u64 <= b.len - at) { b.storeBe16(at, v.truncU16()) }
+}
+internal inline fun wr32(b: &mut Bytes, at: U64, v: U64) {
+  if (at <= b.len && 4u64 <= b.len - at) { b.storeBe32(at, v.truncU32()) }
+}
+internal inline fun wr64(b: &mut Bytes, at: U64, v: U64) {
+  if (at <= b.len && 8u64 <= b.len - at) { b.storeBe64(at, v) }
+}
+
+// dst[at, at + n) = src[from, from + n) when both ranges are inside their buffers
+internal fun copyIn(dst: &mut Bytes, at: U64, src: &Bytes, from: U64, n: U64): Bool {
+  if (at > dst.len || n > dst.len - at || from > src.len || n > src.len - from) { return false }
+  dst.sub(at, n).copyFrom(src.sub(from, n))
+  true
+}

@@ -1,0 +1,1055 @@
+package livetest
+
+// The library against a real PostgreSQL 17 server on the loopback interface (tests/live.sh
+// starts it). Every reply is written down as the letter of its type, the request the library
+// attributes it to, `!` when that request is over, and what it says; an error also has the
+// message of the request it is about and its place, and the first request of its group when that
+// is another one (`E3(23505,S0/1)`). The expected lines come
+// from the protocol documentation and the meaning of the SQL. `livetest PORT`; exits 1 if any
+// check fails.
+import pgwire.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { x = x *% 10u64 +% (c -% 48u8).toU64() }
+  x
+}
+
+fun dec(b: &mut Buf<U8>, v: U64)
+  decreases (v)
+{
+  if (v >= 10u64) { dec(b, v / 10u64) }
+  b.push((48u64 + v % 10u64).truncU8())
+}
+
+fun hex(b: &mut Buf<U8>, v: &Bytes) {
+  val d = b"0123456789abcdef"
+  for (c in v) {
+    b.push(d[(c >> 4u8).toU64()])
+    b.push(d[(c & 15u8).toU64()])
+  }
+}
+
+// ---- a connection ---------------------------------------------------------------------------
+
+data Conn(val c: U64, val rb: Bytes, val at: U64)
+
+partial fun sendAll(net: &mut Net, c: U64, b: &Bytes): Bool {
+  var at = 0u64
+  while (at < b.len) {
+    val r = net.send(c, b.sub(at, b.len - at))
+    if (r == 0u64 || r > b.len) { return false }
+    at = at + r
+  }
+  true
+}
+
+fun value(l: &mut Buf<U8>, v: &Bytes) {
+  var plain = true
+  for (c in v) { if (c < 32u8 || c > 126u8) { plain = false } }
+  if (plain) { l.append(v) } else { hex(l, v) }
+}
+
+// The columns of the row, printable ones as they are, others in hex, `-` for NULL.
+fun columns(l: &mut Buf<U8>, b: &Bytes, cols: &Array<U64, 32>, n: U64) {
+  for (i in 0u64 until n) {
+    if (i > 0u64) { l.push(44u8) }
+    if (cols[2u64 * i + 1u64] == NULL_LEN) { l.push(45u8) } else {
+      value(l, b.sub(cols[2u64 * i], cols[2u64 * i + 1u64]))
+    }
+  }
+}
+
+fun fields(l: &mut Buf<U8>, b: &Bytes, ev: &Array<U64, 12>) {
+  var f: Array<U64, 8> = [0; 8]
+  var p = ev[EV_AT] + 2u64
+  for (i in 0u64 until ev[EV_A]) {
+    p = pgwire_field(b, p, ev[EV_AT] + ev[EV_LEN], f)
+    if (p >= PGWIRE_ERR) { l.append(b"BAD"); return }
+    if (i > 0u64) { l.push(44u8) }
+    l.append(b.sub(f[FIELD_NAME], f[FIELD_NAME_LEN]))
+    l.push(58u8)
+    dec(l, f[FIELD_TYPE])
+    l.push(58u8)
+    dec(l, f[FIELD_FORMAT])
+  }
+}
+
+// One event as a word of the log; base: the number of the scenario's first request, less one.
+fun note(l: &mut Buf<U8>, b: &Bytes, ev: &Array<U64, 12>, cols: &Array<U64, 32>, base: U64) {
+  if (l.len > 0u64 && l[l.len - 1u64] != 32u8) { l.push(32u8) }
+  val k = ev[EV_KIND]
+  l.push(k.truncU8())
+  if (ev[EV_REQ] > base) { dec(l, ev[EV_REQ] - base) }
+  if (ev[EV_DONE] == 1u64) { l.push(33u8) }
+  if (k == MSG_PARSED || k == MSG_BOUND || k == MSG_CLOSED || k == MSG_NO_DATA || k == MSG_SUSPENDED || k == MSG_EMPTY) { return }
+  l.push(40u8)
+  if (k == MSG_ROW) { columns(l, b, cols, ev[EV_A]) }
+  if (k == MSG_FIELDS) { fields(l, b, ev) }
+  if (k == MSG_COMPLETE) { l.append(b.sub(ev[EV_AT], ev[EV_A])) }
+  if (k == MSG_ERROR || k == MSG_NOTICE) { l.append(b.sub(ev[EV_A], ev[EV_B])) }
+  if (k == MSG_ERROR && ev[EV_C] == 1u64) { l.append(b",fatal") }
+  if (k == MSG_ERROR && ev[EV_STEP] != 0u64) {
+    l.push(44u8)
+    l.push(ev[EV_STEP].truncU8())
+    dec(l, ev[EV_STEP_AT])
+    if (ev[EV_GROUP] != ev[EV_REQ]) {
+      l.push(47u8)
+      dec(l, ev[EV_GROUP] - base)
+    }
+  }
+  if (k == MSG_READY) {
+    l.push(ev[EV_A].truncU8())
+    if (ev[EV_C] > 0u64) {
+      l.push(44u8)
+      dec(l, ev[EV_B] - base)
+      l.push(43u8)
+      dec(l, ev[EV_C])
+    }
+  }
+  if (k == MSG_PARAMS) {
+    for (i in 0u64 until ev[EV_A]) {
+      if (i > 0u64) { l.push(44u8) }
+      dec(l, pgwire_param_type(b, ev[EV_AT], ev[EV_LEN], i))
+    }
+  }
+  if (k == MSG_PARAMETER) {
+    l.append(b.sub(ev[EV_AT], ev[EV_A]))
+    l.push(61u8)
+    l.append(b.sub(ev[EV_B], ev[EV_C]))
+  }
+  if (k == MSG_NOTIFY) {
+    l.append(b.sub(ev[EV_AT] + 4u64, ev[EV_B] - ev[EV_AT] - 5u64))
+    l.push(61u8)
+    l.append(b.sub(ev[EV_B], ev[EV_C]))
+  }
+  if (k == MSG_AUTH) { dec(l, ev[EV_A]) }
+  l.push(41u8)
+}
+
+// Reads one event into ev and cols. Its length, an error of the library, or 0 when the server
+// closed the connection.
+partial fun event(net: &mut Net, c: &mut Conn, st: &mut Array<U64, 24>, q: &mut Array<U64, 256>, ev: &mut Array<U64, 12>, cols: &mut Array<U64, 32>,
+  tmp: &mut Bytes): U64 {
+  while (true) {
+    val r = pgwire_next(st, q, c.rb, c.at, c.rb.len, ev, cols)
+    if (r != 0u64) { return r }
+    val n = net.recv(c.c, tmp)
+    if (n == 0u64 || n > tmp.len) { return 0u64 }
+    c.rb.append(tmp.sub(0u64, n))
+  }
+  0u64
+}
+
+// Reads events into l until no reply is on its way, or `most` of them (0: no such limit), or an
+// error of the library, which is written as `error N`, or the end, `closed`.
+partial fun drain(
+  net: &mut Net,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  l: &mut Buf<U8>,
+  base: U64,
+  most: U64,
+  tmp: &mut Bytes
+) {
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 32> = [0; 32]
+  var n = 0u64
+  while ((most == 0u64 && pgwire_wait(st) == WAIT_REPLY) || n < most) {
+    val r = event(net, c, st, q, ev, cols, tmp)
+    if (r == 0u64) { l.append(b" closed"); return }
+    if (r >= PGWIRE_ERR) {
+      l.append(b" error ")
+      dec(l, r - PGWIRE_ERR)
+      return
+    }
+    note(l, c.rb, ev, cols, base)
+    c.at = c.at + r
+    n = n + 1u64
+  }
+  c.rb.truncate(0u64)
+  c.at = 0u64
+}
+
+data Key(val pid: U64, val key: Bytes)
+
+// Connects as `user`, with the ACCEPT_* bits `accept`. The log of the start up to its first ReadyForQuery (parameters left
+// out), or to the authentication request it stops at.
+partial fun open(net: &mut Net, st: &mut Array<U64, 24>, q: &mut Array<U64, 256>, port: U64, user: &Bytes, database: &Bytes, accept: U64, ssl: Bool, l: &mut Buf<U8>,
+  k: &mut Key, tmp: &mut Bytes): Conn {
+  var c = Conn(net.connect(b"127.0.0.1", port), Bytes(), 0u64)
+  if (c.c == 0u64) { l.append(b"no connection"); return c }
+  net.setNoDelay(c.c, 1u64)
+  var o = Bytes.zeros(12000u64)
+  if (ssl) {
+    val n = pgwire_put_ssl_request(o, 0u64)
+    if (!sendAll(net, c.c, o.sub(0u64, n))) { return c }
+    val r = net.recv(c.c, tmp)
+    if (r > tmp.len) { return c }
+    l.append(b"ssl ")
+    dec(l, pgwire_ssl_answer(tmp, 0u64, r))
+    l.push(32u8)
+  }
+  val z = pgwire_init(st, q, accept, 0u64, 0u64)
+  val n = pgwire_put_startup(o, 0u64, user, database, b"application_name\x00livetest\x00")
+  if (z != 0u64 || n >= PGWIRE_ERR || !sendAll(
+    net,
+    c.c,
+    o.sub(0u64, n)
+  )) { l.append(b"no start"); return c }
+  begun(net, c, st, q, l, k, tmp)
+  c
+}
+
+// Reads the start of a session on.
+partial fun begun(
+  net: &mut Net,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  l: &mut Buf<U8>,
+  k: &mut Key,
+  tmp: &mut Bytes
+) {
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 32> = [0; 32]
+  while (true) {
+    val r = event(net, c, st, q, ev, cols, tmp)
+    if (r == 0u64) { l.append(b"closed"); return }
+    if (r >= PGWIRE_ERR) {
+      l.append(b"error ")
+      dec(l, r - PGWIRE_ERR)
+      return
+    }
+    if (ev[EV_KIND] == MSG_KEY) {
+      k = Key(ev[EV_A], Bytes())
+      k.key.append(c.rb.sub(ev[EV_B], ev[EV_C]))
+      l.append(b"K ")
+    } else if (ev[EV_KIND] != MSG_PARAMETER) {
+      note(l, c.rb, ev, cols, 0u64)
+      l.push(32u8)
+    }
+    c.at = c.at + r
+    if (ev[EV_KIND] == MSG_READY || ev[EV_KIND] == MSG_ERROR) { return }
+    if (ev[EV_KIND] == MSG_AUTH && ev[EV_A] != AUTH_OK) { return }
+  }
+}
+
+// ---- checks ---------------------------------------------------------------------------------
+
+data Tally(val pass: U64, val fail: U64)
+
+fun Tally.same(&mut this, out: &mut Out, name: &Bytes, got: &Bytes, want: &Bytes) {
+  if (got == want) {
+    this = this.copy(pass = this.pass + 1u64)
+    out.write(b"ok    ")
+    out.println(name)
+  } else {
+    this = this.copy(fail = this.fail + 1u64)
+    out.write(b"FAIL  ")
+    out.println(name)
+    out.write(b"  got  ")
+    out.println(got)
+    out.write(b"  want ")
+    out.println(want)
+  }
+}
+
+// The log of the messages o[0, n), sent as one request.
+partial fun ask(
+  net: &mut Net,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  o: &Bytes,
+  n: U64,
+  most: U64,
+  tmp: &mut Bytes
+): Bytes {
+  var l = Bytes()
+  if (n >= PGWIRE_ERR) { l.append(b"not written"); return l }
+  val r = pgwire_track(st, q, o, 0u64, n)
+  if (r == 0u64 || r >= PGWIRE_ERR) { l.append(b"not tracked"); return l }
+  if (!sendAll(net, c.c, o.sub(0u64, n))) { l.append(b"not sent"); return l }
+  drain(net, c, st, q, l, r - 1u64, most, tmp)
+  l
+}
+
+partial fun query(
+  net: &mut Net,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  sql: &Bytes,
+  tmp: &mut Bytes
+): Bytes {
+  var o = [0u8; 1024]
+  val n = pgwire_put_query(o, 0u64, sql)
+  ask(net, c, st, q, o, n, 0u64, tmp)
+}
+
+partial fun simple(
+  net: &mut Net,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  t: &mut Tally,
+  out: &mut Out,
+  tmp: &mut Bytes
+) {
+  var l = query(net, c, st, q, b"SELECT 1; SELECT 'a'", tmp)
+  t.same(out, b"Query, two results", l,
+    b"T1(?column?:23:0) D1(1) C1(SELECT 1) T1(?column?:25:0) D1(a) C1(SELECT 1) Z1!(I)")
+  l = query(net, c, st, q, b"", tmp)
+  t.same(out, b"an empty Query", l, b"I1 Z1!(I)")
+  l = query(
+    net,
+    c,
+    st,
+    q,
+    b"SELECT 100 / (3 - g) AS x, NULL AS y, '' AS z FROM generate_series(1, 3) g",
+    tmp
+  )
+  t.same(
+    out,
+    b"an error after rows",
+    l,
+    b"T1(x:23:0,y:25:0,z:25:0) D1(50,-,) D1(100,-,) E1(22012,Q0) Z1!(I)"
+  )
+  l = query(net, c, st, q, b"SELEC 1", tmp)
+  t.same(out, b"a syntax error", l, b"E1(42601,Q0) Z1!(I)")
+  l = query(net, c, st, q, b"BEGIN", tmp)
+  t.same(out, b"in a transaction", l, b"C1(BEGIN) Z1!(T)")
+  l = query(net, c, st, q, b"SELECT * FROM nowhere", tmp)
+  t.same(out, b"in a failed transaction", l, b"E1(42P01,Q0) Z1!(E)")
+  l = query(net, c, st, q, b"ROLLBACK", tmp)
+  t.same(out, b"out of it", l, b"C1(ROLLBACK) Z1!(I)")
+  l = query(net, c, st, q, b"DO $$BEGIN RAISE NOTICE 'hi'; END$$", tmp)
+  t.same(out, b"a notice belongs to no request", l, b"N(00000) C1(DO) Z1!(I)")
+  l = query(net, c, st, q, b"SET TimeZone = 'Asia/Tokyo'", tmp)
+  t.same(out, b"a parameter change", l, b"C1(SET) S(TimeZone=Asia/Tokyo) Z1!(I)")
+  l = query(net, c, st, q, b"LISTEN ch", tmp)
+  l = query(net, c, st, q, b"NOTIFY ch, 'x y'", tmp)
+  t.same(out, b"a notification", l, b"C1(NOTIFY) A(ch=x y) Z1!(I)")
+  l = query(
+    net,
+    c,
+    st,
+    q,
+    b"CREATE TABLE nums AS SELECT generate_series(0, 200) AS n; CREATE TABLE u (k int UNIQUE DEFERRABLE INITIALLY DEFERRED); CREATE ROLE alice LOGIN PASSWORD 'pencil'; CREATE ROLE carol LOGIN PASSWORD 'hunter2'",
+    tmp
+  )
+  t.same(
+    out,
+    b"tables and a role",
+    l,
+    b"C1(SELECT 201) C1(CREATE TABLE) C1(CREATE ROLE) C1(CREATE ROLE) Z1!(I)"
+  )
+  l = query(
+    net,
+    c,
+    st,
+    q,
+    b"CREATE TABLE ruled (a int); CREATE RULE one AS ON INSERT TO ruled DO ALSO SELECT 1 AS x; CREATE RULE two AS ON INSERT TO ruled DO ALSO SELECT 2 AS y",
+    tmp
+  )
+  l = query(net, c, st, q, b"INSERT INTO ruled VALUES (7)", tmp)
+  t.same(out, b"two rules with a SELECT: two results, one CommandComplete", l,
+    b"T1(x:23:0) D1(1) T1(y:23:0) D1(2) C1(INSERT 0 1) Z1!(I)")
+}
+
+partial fun extended(
+  net: &mut Net,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  t: &mut Tally,
+  out: &mut Out,
+  tmp: &mut Bytes
+) {
+  var o = [0u8; 4096]
+  val none: Array<U16, 0> = []
+  val anyType: Array<U32, 0> = []
+  val int4: Array<U32, 1> = [23u32]
+  val bin: Array<U16, 1> = [1u16]
+
+  var p = pgwire_put_parse(o, 0u64, b"q", b"SELECT 100 / n FROM nums WHERE n = $1", anyType)
+  p = pgwire_put_describe(o, p, OF_STATEMENT, b"q")
+  p = pgwire_put_sync(o, p)
+  var l = ask(net, c, st, q, o, p, 0u64, tmp)
+  t.same(out, b"Parse and Describe a statement", l, b"11 t1(23) T1(?column?:23:0) Z1!(I)")
+
+  p = pgwire_put_parse(o, 0u64, b"ins", b"INSERT INTO u VALUES ($1)", int4)
+  p = pgwire_put_describe(o, p, OF_STATEMENT, b"ins")
+  p = pgwire_put_flush(o, p)
+  l = ask(net, c, st, q, o, p, 0u64, tmp)
+  t.same(out, b"Flush brings the replies without a Sync", l, b"11 t1(23) n1!")
+  p = pgwire_put_sync(o, 0u64)
+  l = ask(net, c, st, q, o, p, 0u64, tmp)
+  t.same(out, b"a Sync alone", l, b"Z1!(I)")
+
+  p = pgwire_put_parse(o, 0u64, b"", b"SELECT generate_series(1, 3) AS g", anyType)
+  p = pgwire_put_bind(o, p, b"cur", b"", none, b"", 0u64, none)
+  p = pgwire_put_describe(o, p, OF_PORTAL, b"cur")
+  p = pgwire_put_execute(o, p, b"cur", 2u64)
+  p = pgwire_put_execute(o, p, b"cur", 2u64)
+  p = pgwire_put_close(o, p, OF_PORTAL, b"cur")
+  p = pgwire_put_sync(o, p)
+  l = ask(net, c, st, q, o, p, 0u64, tmp)
+  t.same(out, b"a portal read two rows at a time", l,
+    b"11 21 T1(g:23:0) D1(1) D1(2) s1 D1(3) C1(SELECT 1) 31 Z1!(I)")
+
+  p = pgwire_put_close(o, 0u64, OF_STATEMENT, b"no such statement")
+  p = pgwire_put_sync(o, p)
+  l = ask(net, c, st, q, o, p, 0u64, tmp)
+  t.same(out, b"Close of a statement that is not there", l, b"31 Z1!(I)")
+
+  // a Query after an error is discarded too, up to the Sync
+  p = pgwire_put_parse(o, 0u64, b"", b"SELEC", anyType)
+  val r1 = pgwire_track(st, q, o, 0u64, p)
+  val p2 = pgwire_put_query(o, p, b"SELECT 1")
+  val r2 = pgwire_track(st, q, o, p, p2)
+  val p3 = pgwire_put_sync(o, p2)
+  val r3 = pgwire_track(st, q, o, p2, p3)
+  l = Bytes()
+  if (r2 == r1 + 1u64 && r3 == r1 + 2u64 && sendAll(net, c.c, o.sub(0u64, p3))) {
+    drain(net, c, st, q, l, r1 - 1u64, 0u64, tmp)
+  }
+  t.same(out, b"a Query is skipped like the rest", l, b"E1!(42601,P0) Z3!(I,2+1)")
+  p = pgwire_put_execute(o, 0u64, b"", 0u64)
+  l = ask(net, c, st, q, o, p, 1u64, tmp)
+  t.same(out, b"Execute without a portal", l, b"E1!(34000,E0)")
+  p = pgwire_put_sync(o, 0u64)
+  l = ask(net, c, st, q, o, p, 0u64, tmp)
+  t.same(out, b"and its Sync, a later request", l, b"Z1!(I)")
+
+  // the constraint is checked when the Sync commits: the error is the Sync's
+  var all = Bytes()
+  var v = [0u8; 8]
+  val n = pgwire_param_int4(v, 0u64, 1i32)
+  var first = 0u64
+  for (i in 0u64 until 2u64) {
+    p = pgwire_put_bind(o, 0u64, b"", b"ins", bin, v.sub(0u64, n), 1u64, none)
+    p = pgwire_put_execute(o, p, b"", 0u64)
+    val r = pgwire_track(st, q, o, 0u64, p)
+    if (i == 0u64) { first = r }
+    all.append(o.sub(0u64, p))
+  }
+  p = pgwire_put_sync(o, 0u64)
+  val r = pgwire_track(st, q, o, 0u64, p)
+  all.append(o.sub(0u64, p))
+  l = Bytes()
+  if (r == first + 2u64 && sendAll(net, c.c, all)) { drain(
+    net,
+    c,
+    st,
+    q,
+    l,
+    first - 1u64,
+    0u64,
+    tmp
+  ) }
+  t.same(
+    out,
+    b"an error at the Sync",
+    l,
+    b"21 C1!(INSERT 0 1) 22 C2!(INSERT 0 1) E3(23505,S0/1) Z3!(I)"
+  )
+  l = query(net, c, st, q, b"SELECT count(*) FROM u", tmp)
+  t.same(out, b"and nothing of the batch was kept", l, b"T1(count:20:0) D1(0) C1(SELECT 1) Z1!(I)")
+}
+
+// 500 rows of five columns, read with pgwire_rows (32 a call) and, when it takes nothing,
+// pgwire_next: each column is what the SQL says, as text: g, NULL, an empty text, 'ab' g % 5
+// times, g * 1000003. What pgwire_next gives besides is the letters of its types.
+partial fun manyRows(
+  net: &mut Net,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  t: &mut Tally,
+  out: &mut Out,
+  tmp: &mut Bytes
+) {
+  var o = [0u8; 1024]
+  val none: Array<U16, 0> = []
+  val anyType: Array<U32, 0> = []
+  var p = pgwire_put_parse(
+    o,
+    0u64,
+    b"",
+    b"SELECT g, NULL::int4, ''::text, repeat('ab', g % 5), g::int8 * 1000003 FROM generate_series(1, 500) g",
+    anyType
+  )
+  p = pgwire_put_bind(o, p, b"", b"", none, b"", 0u64, none)
+  p = pgwire_put_execute(o, p, b"", 0u64)
+  p = pgwire_put_sync(o, p)
+  val r = pgwire_track(st, q, o, 0u64, p)
+  var ok = r != 0u64 && r < PGWIRE_ERR && sendAll(net, c.c, o.sub(0u64, p))
+  var spans: Array<U32, 320> = [0u32; 320]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 32> = [0; 32]
+  var rows = 0u64
+  var wrong = 0u64
+  var rest = Bytes()
+  while (ok && pgwire_wait(st) == WAIT_REPLY) {
+    val base = c.at
+    val n = pgwire_rows(st, q, c.rb, base, c.rb.len, ev, spans, 5u64)
+    if (n > 0u64) {
+      for (i in 0u64 until ev[EV_B]) {
+        val g = rows + i + 1u64
+        val k = 10u64 * i
+        var e = Bytes()
+        dec(e, g)
+        if (!eq(
+          c.rb.sub(base + spans[k].toU64(), spans[k + 1u64].toU64()),
+          e
+        )) { wrong = wrong + 1u64 }
+        if (spans[k + 3u64] != 0xFFFF_FFFFu32) { wrong = wrong + 1u64 }
+        if (spans[k + 5u64] != 0u32) { wrong = wrong + 1u64 }
+        var ab = Bytes()
+        for (j in 0u64 until g % 5u64) { ab.append(b"ab") }
+        if (!eq(
+          c.rb.sub(base + spans[k + 6u64].toU64(), spans[k + 7u64].toU64()),
+          ab
+        )) { wrong = wrong + 1u64 }
+        var big = Bytes()
+        dec(big, g * 1000003u64)
+        if (!eq(
+          c.rb.sub(base + spans[k + 8u64].toU64(), spans[k + 9u64].toU64()),
+          big
+        )) { wrong = wrong + 1u64 }
+      }
+      rows = rows + ev[EV_B]
+      c.at = base + n
+    } else {
+      val m = pgwire_next(st, q, c.rb, base, c.rb.len, ev, cols)
+      if (m >= PGWIRE_ERR) {
+        ok = false
+      } else if (m == 0u64) {
+        val got = net.recv(c.c, tmp)
+        if (got == 0u64 || got > tmp.len) { ok = false } else { c.rb.append(tmp.sub(0u64, got)) }
+      } else {
+        rest.push(ev[EV_KIND].truncU8())
+        if (ev[EV_KIND] == MSG_ROW) { wrong = wrong + 1u64 }
+        c.at = base + m
+      }
+    }
+  }
+  c.rb.truncate(0u64)
+  c.at = 0u64
+  var l = Bytes()
+  dec(l, rows)
+  l.append(b" rows, ")
+  dec(l, wrong)
+  l.append(b" wrong, ")
+  l.append(rest)
+  t.same(out, b"500 rows of five columns, pgwire_rows first", l, b"500 rows, 0 wrong, 12CZ")
+}
+
+// 200 requests `SELECT 100 / n`, one in seven dividing by zero. pipeline: a Sync in each;
+// batch: one for every 20, a request of its own.
+partial fun flight(
+  net: &mut Net,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  t: &mut Tally,
+  out: &mut Out,
+  pipeline: Bool,
+  tmp: &mut Bytes
+) {
+  var o = [0u8; 256]
+  val bin: Array<U16, 1> = [1u16]
+  var all = Bytes()
+  var want = Bytes()
+  var first = 0u64
+  var k = 0u64                                     // requests so far
+  var failed = 0u64                                // the request that failed in this batch
+  var group = 1u64                                 // the first request of this batch
+  var bad = 0u64
+  for (i in 1u64 until 201u64) {
+    val n = if (i % 7u64 == 0u64) { 0u64 } else { i }
+    var v = [0u8; 8]
+    val m = pgwire_param_int4(v, 0u64, n.truncU32().truncI32())
+    var p = pgwire_put_bind(o, 0u64, b"", b"q", bin, v.sub(0u64, m), 1u64, bin)
+    p = pgwire_put_execute(o, p, b"", 0u64)
+    if (pipeline) { p = pgwire_put_sync(o, p) }
+    val r = pgwire_track(st, q, o, 0u64, p)
+    if (i == 1u64) { first = r }
+    k = k + 1u64
+    if (r != first + k - 1u64) { bad = bad + 1u64 }
+    all.append(o.sub(0u64, p))
+    if (failed == 0u64) {
+      if (want.len > 0u64) { want.push(32u8) }
+      want.push(50u8)
+      dec(want, k)
+      if (n == 0u64) {
+        want.append(b" E")
+        dec(want, k)
+        want.append(if (pipeline) { b"(22012,E1" } else { b"!(22012,E1" })
+        if (!pipeline) {
+          failed = k
+          if (k != group) {
+            want.push(47u8)
+            dec(want, group)
+          }
+        }
+        want.push(41u8)
+      } else {
+        want.append(b" D")
+        dec(want, k)
+        want.push(40u8)
+        var x = [0u8; 4]
+        x[3] = (100u64 / n).truncU8()
+        hex(want, x)
+        want.append(b") C")
+        dec(want, k)
+        want.append(if (pipeline) { b"(SELECT 1)" } else { b"!(SELECT 1)" })
+      }
+      if (pipeline) {
+        want.append(b" Z")
+        dec(want, k)
+        want.append(b"!(I)")
+      }
+    }
+    if (!pipeline && i % 20u64 == 0u64) {
+      p = pgwire_put_sync(o, 0u64)
+      k = k + 1u64
+      if (pgwire_track(st, q, o, 0u64, p) != first + k - 1u64) { bad = bad + 1u64 }
+      all.append(o.sub(0u64, p))
+      want.append(b" Z")
+      dec(want, k)
+      want.append(b"!(I")
+      if (failed != 0u64 && k - failed > 1u64) {
+        want.push(44u8)
+        dec(want, failed + 1u64)
+        want.push(43u8)
+        dec(want, k - failed - 1u64)
+      }
+      want.push(41u8)
+      failed = 0u64
+      group = k + 1u64
+    }
+  }
+  var l = Bytes()
+  if (bad == 0u64 && sendAll(net, c.c, all)) { drain(net, c, st, q, l, first - 1u64, 0u64, tmp) }
+  t.same(out, if (pipeline) { b"200 requests in flight, a Sync in each, 28 errors" } else {
+    b"200 requests in flight, a Sync for every 20, an error in each batch"
+  }, l, want)
+}
+
+fun eq(a: &Bytes, b: &Bytes): Bool = a == b
+
+// The binary forms: what the server reads of our parameters, and what we read of its columns.
+partial fun values(
+  net: &mut Net,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  t: &mut Tally,
+  out: &mut Out,
+  tmp: &mut Bytes
+) {
+  var o = [0u8; 2048]
+  val nof: Array<U16, 0> = []
+  val types: Array<U32, 8> = [21u32, 23u32, 20u32, 16u32, 700u32, 701u32, 25u32, 23u32]
+  val bin: Array<U16, 1> = [1u16]
+  var v = [0u8; 128]
+  var m = pgwire_param_int2(v, 0u64, -12345i16)
+  m = pgwire_param_int4(v, m, -2147483648i32)
+  m = pgwire_param_int8(v, m, 9007199254740993i64)
+  m = pgwire_param_bool(v, m, 1u64)
+  m = pgwire_param_float4(v, m, -1.5f32)
+  m = pgwire_param_float8(v, m, 0.1f64)
+  m = pgwire_param_bytes(v, m, b"caf\xC3\xA9")
+  m = pgwire_param_null(v, m)
+  var p = pgwire_put_parse(
+    o,
+    0u64,
+    b"",
+    b"SELECT $1 = -12345, $2 = -2147483648, $3 = 9007199254740993, $4, $5 = '-1.5'::float4, $6 = '0.1'::float8, $7 = U&'caf\\00E9', $8 IS NULL",
+    types
+  )
+  p = pgwire_put_bind(o, p, b"", b"", bin, v.sub(0u64, m), 8u64, nof)
+  p = pgwire_put_execute(o, p, b"", 0u64)
+  p = pgwire_put_sync(o, p)
+  var l = ask(net, c, st, q, o, p, 0u64, tmp)
+  t.same(
+    out,
+    b"the server reads eight binary parameters as meant",
+    l,
+    b"11 21 D1(t,t,t,t,t,t,t,t) C1(SELECT 1) Z1!(I)"
+  )
+
+  val none: Array<U32, 0> = []
+  p = pgwire_put_parse(
+    o,
+    0u64,
+    b"",
+    b"SELECT (-12345)::int2, (-2147483648)::int4, 9007199254740993::int8, false, '-1.5'::float4, '0.1'::float8, U&'caf\\00E9', NULL::int4, 'NaN'::float8",
+    none
+  )
+  p = pgwire_put_bind(o, p, b"", b"", nof, b"", 0u64, bin)
+  p = pgwire_put_execute(o, p, b"", 0u64)
+  p = pgwire_put_sync(o, p)
+  val r = pgwire_track(st, q, o, 0u64, p)
+  var ev: Array<U64, 12> = [0; 12]
+  var w: Array<U64, 32> = [0; 32]
+  var good = false
+  if (r > 0u64 && sendAll(net, c.c, o.sub(0u64, p))) {
+    while (pgwire_pending(st) > 0u64) {
+      val e = event(net, c, st, q, ev, w, tmp)
+      if (e == 0u64 || e >= PGWIRE_ERR) { break }
+      if (ev[EV_KIND] == MSG_ROW) {
+        var a: Array<I64, 1> = [0; 1]
+        var b: Array<I64, 1> = [0; 1]
+        var d: Array<I64, 1> = [0; 1]
+        var g: Array<I64, 1> = [9; 1]
+        var f: Array<F32, 1> = [0.0f32]
+        var h: Array<F64, 1> = [0.0f64]
+        var nan: Array<F64, 1> = [0.0f64]
+        good = ev[EV_A] == 9u64 && pgwire_int2(c.rb, w[0], w[1], a) == 0u64 && a[0] == -12345i64
+          && pgwire_int4(c.rb, w[2], w[3], b) == 0u64 && b[0] == -2147483648i64
+          && pgwire_int8(c.rb, w[4], w[5], d) == 0u64 && d[0] == 9007199254740993i64
+          && pgwire_bool(c.rb, w[6], w[7], g) == 0u64 && g[0] == 0i64
+          && pgwire_float4(c.rb, w[8], w[9], f) == 0u64 && f[0] == -1.5f32
+          && pgwire_float8(c.rb, w[10], w[11], h) == 0u64 && h[0] == 0.1f64
+          && eq(c.rb.sub(w[12], w[13]), b"caf\xC3\xA9") && w[15] == NULL_LEN
+          && pgwire_int4(c.rb, w[14], w[15], b) == E_NULL
+          && pgwire_float8(c.rb, w[16], w[17], nan) == 0u64 && nan[0] != nan[0]
+      }
+      c.at = c.at + e
+    }
+  }
+  c.rb.truncate(0u64)
+  c.at = 0u64
+  t.same(
+    out,
+    b"nine binary columns read as the server meant",
+    if (good) { b"yes" } else { b"no" },
+    b"yes"
+  )
+}
+
+partial fun ends(
+  net: &mut Net,
+  clock: &mut Clock,
+  port: U64,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  k: &Key,
+  t: &mut Tally,
+  out: &mut Out,
+  tmp: &mut Bytes
+) {
+  // CancelRequest on a connection of its own, a moment after the query
+  var o = [0u8; 256]
+  val n = pgwire_put_query(o, 0u64, b"SELECT pg_sleep(20)")
+  val r = pgwire_track(st, q, o, 0u64, n)
+  var l = Bytes()
+  if (sendAll(net, c.c, o.sub(0u64, n))) {
+    val go = clock.now() + 300000000u64
+    while (clock.now() < go) {}
+    val x = net.connect(b"127.0.0.1", port)
+    val m = pgwire_put_cancel(o, 0u64, k.pid, k.key)
+    if (x != 0u64 && sendAll(net, x, o.sub(0u64, m))) {
+      val gone = net.recv(x, tmp)
+      net.close(x)
+      drain(net, c, st, q, l, r - 1u64, 0u64, tmp)
+    }
+  }
+  t.same(out, b"CancelRequest", l, b"T1(pg_sleep:2278:0) E1(57014,Q0) Z1!(I)")
+
+  var sa = [0u64; 24]
+  var qa = [0u64; 256]
+  var kk = Key(0u64, Bytes())
+  l = Bytes()
+  var a = open(net, sa, qa, port, b"postgres", b"no_such_db", ACCEPT_NONE, false, l, kk, tmp)
+  t.same(out, b"a database that is not there", l, b"R(0) E(3D000,fatal) ")
+  net.close(a.c)
+
+  // SCRAM: the server's own messages, and its refusal of a proof of zeros
+  l = Bytes()
+  a = open(net, sa, qa, port, b"alice", b"postgres", ACCEPT_SASL, true, l, kk, tmp)
+  t.same(out, b"SSLRequest refused, then SASL asked for", l, b"ssl 2 R(10) ")
+  var p =
+    pgwire_put_sasl_initial(o, 0u64, b"SCRAM-SHA-256", b"n,,n=,r=abcdefghijklmnopqrstuvwx", 1u64)
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 32> = [0; 32]
+  l = Bytes()
+  if (sendAll(net, a.c, o.sub(0u64, p))) {
+    val e = event(net, a, sa, qa, ev, cols, tmp)
+    if (e > 0u64 && e < PGWIRE_ERR && ev[EV_KIND] == MSG_AUTH && ev[EV_A] == AUTH_SASL_CONTINUE) {
+      var sf = Bytes()
+      sf.append(a.rb.sub(ev[EV_B], ev[EV_C]))
+      l.append(sf.sub(0u64, 26u64))
+      var comma = 0u64
+      while (comma < sf.len && sf[comma] != 44u8) { comma = comma + 1u64 }
+      var f = Bytes()
+      f.append(b"c=biws,")
+      f.append(sf.sub(0u64, comma))
+      f.append(b",p=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+      p = pgwire_put_sasl_response(o, 0u64, f)
+      a.at = a.at + e
+      if (sendAll(net, a.c, o.sub(0u64, p))) { drain(net, a, sa, qa, l, 0u64, 1u64, tmp) }
+    }
+  }
+  t.same(out, b"SASL: the server's nonce extends ours; a wrong proof is refused", l,
+    b"r=abcdefghijklmnopqrstuvwx E(28P01,fatal)")
+  net.close(a.c)
+
+  l = query(net, c, st, q, b"SELECT pg_terminate_backend(pg_backend_pid()), pg_sleep(5)", tmp)
+  t.same(
+    out,
+    b"the server ends the session",
+    l,
+    b"T1(pg_terminate_backend:16:0,pg_sleep:2278:0) E1(57P01,fatal,Q0)"
+  )
+  net.close(c.c)
+}
+
+// The first message in o, n bytes of the greatest length the library writes, and then one a byte
+// longer, made here: the log of the answers to both, each with a Sync behind it.
+partial fun edge(net: &mut Net, port: U64, t: &mut Tally, out: &mut Out, name: &Bytes, o: &mut Bytes, n: U64, want: &Bytes,
+  tmp: &mut Bytes) {
+  var st = [0u64; 24]
+  var q = [0u64; 256]
+  var k = Key(0u64, Bytes())
+  var l = Bytes()
+  var c = open(net, st, q, port, b"postgres", b"postgres", ACCEPT_NONE, false, l, k, tmp)
+  l = Bytes()
+  val m = pgwire_put_sync(o, n)
+  if (m == n + 5u64) { l = ask(net, c, st, q, o, m, 0u64, tmp) }
+  l.append(b" / ")
+  val len = n                                      // the length field that is one too great
+  o[1] = (len >> 24u64).truncU8()
+  o[2] = (len >> 16u64).truncU8()
+  o[3] = (len >> 8u64).truncU8()
+  o[4] = len.truncU8()
+  if (sendAll(net, c.c, o.sub(0u64, n + 1u64))) { gone(net, c.c, l, tmp) }
+  net.close(c.c)
+  t.same(out, name, l, want)
+}
+
+// Writes `closed` when the server closes the connection, or the type byte of what it sends.
+partial fun gone(net: &mut Net, c: U64, l: &mut Buf<U8>, tmp: &mut Bytes) {
+  val r = net.recv(c, tmp)
+  if (r == 0u64 || r > tmp.len) { l.append(b"closed") } else { l.push(tmp[0]) }
+}
+
+// The greatest messages the library writes, and that the server reads no greater ones.
+partial fun limits(net: &mut Net, port: U64, t: &mut Tally, out: &mut Out, tmp: &mut Bytes) {
+  var o = Bytes.zeros(140000u64)
+  var x = Bytes.zeros(70000u64)
+  x.fill(97u8)
+  var n = pgwire_put_describe(o, 0u64, OF_STATEMENT, x.sub(0u64, 9994u64))
+  edge(
+    net,
+    port,
+    t,
+    out,
+    b"Describe of 10000 bytes and of 10001",
+    o,
+    n,
+    b"E1(26000,D0) Z1!(I) / closed",
+    tmp
+  )
+  n = pgwire_put_close(o, 0u64, OF_STATEMENT, x.sub(0u64, 9994u64))
+  edge(net, port, t, out, b"Close of 10000 bytes and of 10001", o, n, b"31 Z1!(I) / closed", tmp)
+  n = pgwire_put_execute(o, 0u64, x.sub(0u64, 9991u64), 0u64)
+  edge(
+    net,
+    port,
+    t,
+    out,
+    b"Execute of 10000 bytes and of 10001",
+    o,
+    n,
+    b"E1(34000,E0) Z1!(I) / closed",
+    tmp
+  )
+
+  // the startup message: at the limit it is read (and answered with AuthenticationOk, then an
+  // error, for there is no such role); one byte more, made here, is not
+  for (more in 0u64 until 2u64) {
+    n = pgwire_put_startup(o, 0u64, x.sub(0u64, 9989u64), b"", b"")
+    var l = Bytes()
+    if (n == 10004u64) {
+      if (more == 1u64) {                          // the two zero bytes at its end move up
+        o[n - 2u64] = 97u8
+        o[n] = 0u8
+        o[3] = o[3] + 1u8
+      }
+      val c = net.connect(b"127.0.0.1", port)
+      if (sendAll(net, c, o.sub(0u64, n + more))) { gone(net, c, l, tmp) }
+      net.close(c)
+    }
+    t.same(out, if (more == 0u64) { b"a startup message of 10004 bytes" } else { b"and one of 10005" },
+      l, if (more == 0u64) { b"R" } else { b"closed" })
+  }
+  secret(
+    net,
+    port,
+    t,
+    out,
+    b"a password of 65535 bytes",
+    b"carol",
+    0u64,
+    b"R(3) E(28P01,fatal)",
+    tmp
+  )
+  secret(net, port, t, out, b"and of 65536", b"carol", 1u64, b"R(3) closed", tmp)
+  secret(
+    net,
+    port,
+    t,
+    out,
+    b"a SASLInitialResponse of 1024 bytes",
+    b"alice",
+    0u64,
+    b"R(10) E(08P01,fatal)",
+    tmp
+  )
+  secret(net, port, t, out, b"and of 1025", b"alice", 1u64, b"R(10) E(28P01,fatal)", tmp)
+}
+
+// Answers the server's authentication request with the longest message, or one byte more.
+partial fun secret(net: &mut Net, port: U64, t: &mut Tally, out: &mut Out, name: &Bytes, user: &Bytes, more: U64, want: &Bytes,
+  tmp: &mut Bytes) {
+  var st = [0u64; 24]
+  var q = [0u64; 256]
+  var k = Key(0u64, Bytes())
+  var l = Bytes()
+  var o = Bytes.zeros(70000u64)
+  var x = Bytes.zeros(70000u64)
+  x.fill(97u8)
+  var c = open(net, st, q, port, user, b"postgres", ACCEPT_SASL | ACCEPT_PASSWORD, false, l, k, tmp)
+  val sasl = user.len == 5u64 && user[0] == 97u8
+  val n = if (sasl) {
+    pgwire_put_sasl_initial(o, 0u64, b"SCRAM-SHA-256", x.sub(0u64, 1002u64), 1u64)
+  } else { pgwire_put_password(o, 0u64, x.sub(0u64, 65530u64)) }
+  if (n == (if (sasl) { 1025u64 } else { 65536u64 })) {
+    val len = n - 1u64 + more
+    o[2] = (len >> 16u64).truncU8()
+    o[3] = (len >> 8u64).truncU8()
+    o[4] = len.truncU8()
+    if (sendAll(net, c.c, o.sub(0u64, n + more))) { begun(net, c, st, q, l, k, tmp) }
+  }
+  net.close(c.c)
+  while (l.len > 0u64 && l[l.len - 1u64] == 32u8) { l.truncate(l.len - 1u64) }
+  t.same(out, name, l, want)
+}
+
+// The ways to log in that the caller accepts, and those it does not.
+partial fun logins(net: &mut Net, port: U64, t: &mut Tally, out: &mut Out, tmp: &mut Bytes) {
+  var st = [0u64; 24]
+  var q = [0u64; 256]
+  var k = Key(0u64, Bytes())
+  var o = [0u8; 64]
+  var l = Bytes()
+  var c = open(net, st, q, port, b"carol", b"postgres", ACCEPT_PASSWORD, false, l, k, tmp)
+  val n = pgwire_put_password(o, 0u64, b"hunter2")
+  if (sendAll(net, c.c, o.sub(0u64, n))) { begun(net, c, st, q, l, k, tmp) }
+  net.close(c.c)
+  t.same(out, b"a login with the password in clear", l, b"R(3) R(0) K Z(I) ")
+  l = Bytes()
+  c = open(net, st, q, port, b"carol", b"postgres", ACCEPT_SASL | ACCEPT_MD5, false, l, k, tmp)
+  net.close(c.c)
+  t.same(out, b"which a caller that accepts SASL and MD5 never sends", l, b"error 21")
+  l = Bytes()
+  c = open(net, st, q, port, b"alice", b"postgres", ACCEPT_PASSWORD, false, l, k, tmp)
+  net.close(c.c)
+  t.same(out, b"SASL asked of a caller that does not accept it", l, b"error 21")
+  l = Bytes()
+  c = open(net, st, q, port, b"postgres", b"postgres", ACCEPT_SASL, false, l, k, tmp)
+  net.close(c.c)
+  t.same(
+    out,
+    b"a server that asks for nothing is refused by a caller that wants SASL",
+    l,
+    b"error 21"
+  )
+}
+
+// A login trigger that listens and notifies: the notification comes before ReadyForQuery.
+partial fun trigger(
+  net: &mut Net,
+  port: U64,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  t: &mut Tally,
+  out: &mut Out,
+  tmp: &mut Bytes
+) {
+  var l = query(net, c, st, q, b"CREATE DATABASE lt", tmp)
+  var s2 = [0u64; 24]
+  var q2 = [0u64; 256]
+  var k = Key(0u64, Bytes())
+  l = Bytes()
+  var d = open(net, s2, q2, port, b"postgres", b"lt", ACCEPT_NONE, false, l, k, tmp)
+  l = query(
+    net,
+    d,
+    s2,
+    q2,
+    b"CREATE FUNCTION f() RETURNS event_trigger LANGUAGE plpgsql AS $$BEGIN LISTEN ch; PERFORM pg_notify('ch', 'hello'); RAISE NOTICE 'hi'; END$$; CREATE EVENT TRIGGER g ON login EXECUTE FUNCTION f(); ALTER EVENT TRIGGER g ENABLE ALWAYS",
+    tmp
+  )
+  net.close(d.c)
+  t.same(out, b"a login trigger", l,
+    b"C1(CREATE FUNCTION) C1(CREATE EVENT TRIGGER) C1(ALTER EVENT TRIGGER) Z1!(I)")
+  l = Bytes()
+  d = open(net, s2, q2, port, b"postgres", b"lt", ACCEPT_NONE, false, l, k, tmp)
+  net.close(d.c)
+  t.same(out, b"its notice and its notification arrive before the first ReadyForQuery", l,
+    b"R(0) K N(00000) A(ch=hello) Z(I) ")
+
+  // a request that failed and is over, then the end of the session: that names nobody
+  l = Bytes()
+  d = open(net, s2, q2, port, b"postgres", b"postgres", ACCEPT_NONE, false, l, k, tmp)
+  var o = [0u8; 256]
+  val nof: Array<U16, 0> = []
+  var p = pgwire_put_execute(o, 0u64, b"nowhere", 0u64)
+  l = ask(net, d, s2, q2, o, p, 1u64, tmp)
+  var sql = Bytes()
+  sql.append(b"SELECT pg_terminate_backend(")
+  dec(sql, k.pid)
+  sql.append(b")")
+  val x = query(net, c, st, q, sql, tmp)
+  drain(net, d, s2, q2, l, 0u64, 1u64, tmp)
+  net.close(d.c)
+  t.same(out, b"a FATAL after the only request failed names no request", l,
+    b"E1!(34000,E0) E(57P01,fatal)")
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val port = num(args.bytes(0u64))
+  var tmp = Bytes.zeros(65536u64)
+  var t = Tally(0u64, 0u64)
+  var k = Key(0u64, Bytes())
+  var l = Bytes()
+  var st = [0u64; 24]
+  var q = [0u64; 256]
+  var c = open(net, st, q, port, b"postgres", b"postgres", ACCEPT_NONE, false, l, k, tmp)
+  t.same(out, b"the start", l, b"R(0) K Z(I) ")
+  if (t.fail > 0u64) { return 1u8 }
+  c.rb.truncate(0u64)
+  c.at = 0u64
+  simple(net, c, st, q, t, out, tmp)
+  extended(net, c, st, q, t, out, tmp)
+  manyRows(net, c, st, q, t, out, tmp)
+  flight(net, c, st, q, t, out, true, tmp)
+  flight(net, c, st, q, t, out, false, tmp)
+  values(net, c, st, q, t, out, tmp)
+  logins(net, port, t, out, tmp)
+  limits(net, port, t, out, tmp)
+  trigger(net, port, c, st, q, t, out, tmp)
+  ends(net, clock, port, c, st, q, k, t, out, tmp)
+  out.println("${t.pass} passed, ${t.fail} failed")
+  if (t.fail > 0u64) { 1u8 } else { 0u8 }
+}

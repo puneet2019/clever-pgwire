@@ -1,0 +1,610 @@
+package pgwire
+
+// The messages a server sends (PostgreSQL 17 documentation, 53.7 "Message Formats"): their
+// frame, the format of each body, and reading one message at a time against the reply queue.
+// docs/DESIGN.md "Reading".
+//
+// Nothing is copied: an event gives offsets and lengths into the caller's buffer. The type
+// byte and the length are judged as soon as the 5-byte header is there, before the caller is
+// asked to make room for the body; the body is judged as a whole before the event is given.
+
+// ---- frames ---------------------------------------------------------------------------------
+
+// The size of a message of which `avail` bytes are there and whose length field says n: n + 1
+// (the type byte is not counted by n), 0 when bytes are missing, E_SIZE.
+internal fun frameCheck(avail: U64, n: U64, limit: U64): U64 =
+  if (n < 4u64 || n > limit) {
+    E_SIZE
+  } else if (avail < n +% 1u64) {
+    0u64
+  } else {
+    n +% 1u64
+  }
+
+// Can a message of type `tag` have the length field n? Exact for the messages of a fixed size,
+// the shortest form for the others; true for a type that is not known.
+internal fun lengthFits(tag: U64, n: U64): Bool =
+  if (tag == MSG_ROW || tag == MSG_FIELDS || tag == MSG_PARAMS || tag == MSG_PARAMETER) {
+    n >= 6u64
+  } else if (tag == MSG_PARSED || tag == MSG_BOUND || tag == MSG_CLOSED || tag == MSG_NO_DATA
+      || tag == MSG_EMPTY || tag == MSG_SUSPENDED) {
+    n == 4u64
+  } else if (tag == MSG_READY) {
+    n == 5u64
+  } else if (tag == MSG_COMPLETE || tag == MSG_ERROR || tag == MSG_NOTICE) {
+    n >= 5u64
+  } else if (tag == MSG_AUTH) {
+    n >= 8u64
+  } else if (tag == MSG_NOTIFY) {
+    n >= 10u64
+  } else if (tag == MSG_KEY) {
+    n == 12u64
+  } else if (tag == MSG_VERSION) {
+    n >= 12u64
+  } else {
+    true
+  }
+
+// ---- phases ---------------------------------------------------------------------------------
+
+// Can a message of type `tag` come in phase `ph`? In PH_READY the reply queue decides.
+internal fun phaseFits(ph: U64, tag: U64): Bool =
+  if (ph == PH_READY) {
+    true
+  } else if (ph == PH_AUTH) {
+    tag == MSG_AUTH || tag == MSG_ERROR || tag == MSG_NOTICE || tag == MSG_VERSION
+  } else if (ph == PH_STARTING) {
+    tag == MSG_PARAMETER || tag == MSG_KEY || tag == MSG_READY || tag == MSG_ERROR
+      || tag == MSG_NOTICE || tag == MSG_VERSION || tag == MSG_NOTIFY
+  } else {
+    false
+  }
+
+// The phase after a message that fits phase `ph`; code is an Authentication* message's.
+internal fun phaseNext(ph: U64, tag: U64, code: U64): U64 =
+  if (ph == PH_AUTH && tag == MSG_AUTH && code == AUTH_OK) {
+    PH_STARTING
+  } else if (ph == PH_STARTING && tag == MSG_READY) {
+    PH_READY
+  } else if (ph != PH_READY && tag == MSG_ERROR) {
+    PH_ENDED
+  } else {
+    ph
+  }
+
+// Can Authentication code `code` follow code `last` (0: the first)? A challenge needs an
+// exchange it belongs to.
+internal fun authFits(last: U64, code: U64): Bool =
+  if (code == AUTH_SASL_CONTINUE || code == AUTH_SASL_FINAL) {
+    last == AUTH_SASL || last == AUTH_SASL_CONTINUE
+  } else if (code == AUTH_GSS_CONTINUE) {
+    last == AUTH_GSS || last == AUTH_SSPI || last == AUTH_GSS_CONTINUE
+  } else {
+    code == AUTH_OK || last == 0u64
+  }
+
+// The ACCEPT_* bits an Authentication request with code `code` needs one of; for code 0, that is
+// when nothing was asked, ACCEPT_NONE. A GSS or SSPI exchange goes on with the same code.
+internal fun acceptBit(code: U64): U64 =
+  if (code == 0u64) {
+    ACCEPT_NONE
+  } else if (code == AUTH_CLEARTEXT) {
+    ACCEPT_PASSWORD
+  } else if (code == AUTH_MD5) {
+    ACCEPT_MD5
+  } else if (code == AUTH_GSS) {
+    ACCEPT_GSS
+  } else if (code == AUTH_SSPI) {
+    ACCEPT_SSPI
+  } else if (code == AUTH_GSS_CONTINUE) {
+    ACCEPT_GSS | ACCEPT_SSPI
+  } else if (code == AUTH_SASL || code == AUTH_SASL_CONTINUE || code == AUTH_SASL_FINAL) {
+    ACCEPT_SASL
+  } else {
+    0u64
+  }
+
+// Does a caller that accepts `accept` accept code `code` after `last` (0: the first)? A request
+// must be of an accepted kind; AuthenticationOk must end one, and a SASL exchange only after
+// AuthenticationSASLFinal, which carries the server's proof.
+internal fun authAccepted(accept: U64, last: U64, code: U64): Bool =
+  if (code != AUTH_OK) {
+    (accept & acceptBit(code)) != 0u64
+  } else {
+    last != AUTH_SASL && last != AUTH_SASL_CONTINUE && (accept & acceptBit(last)) != 0u64
+  }
+
+// A set of ACCEPT_* bits, not empty?
+internal fun acceptOk(accept: U64): Bool = accept != 0u64 && accept <= 63u64
+
+// Messages the server sends at any time after the start: they answer no request.
+internal fun isAsync(tag: U64): Bool =
+  tag == MSG_NOTICE || tag == MSG_PARAMETER || tag == MSG_NOTIFY
+
+// ---- strings --------------------------------------------------------------------------------
+
+// The offset of the zero byte that ends the String at `from`, or `end` when there is none
+// before it.
+internal fun stringEnd(b: &Bytes, from: U64, end: U64): U64
+  ensures result <= end && (from > end || from <= result)
+  && (result == end || result >= b.len || b[result] == 0u8)
+    proof by simp
+{
+  if (from >= end) { return end }
+  var z = end
+  for (i in from until end)
+    invariant (from <= z && z <= end && (z == end || z >= b.len || b[z] == 0u8))
+  {
+    if (rd8(b, i) == 0u64) { z = i; break }
+  }
+  z
+}
+
+// ---- rows -----------------------------------------------------------------------------------
+
+// Where the value whose Int32 length field sits at p and says v ends, inside `end`: v bytes
+// after the field, none for NULL (-1). E_MALFORMED when it does not fit (any other negative
+// length included).
+internal fun valueNext(p: U64, end: U64, v: U64): U64 =
+  if (p > end || end -% p < 4u64) {
+    E_MALFORMED
+  } else if (v == 0xFFFF_FFFFu64) {
+    p +% 4u64
+  } else if (v > end -% p -% 4u64) {
+    E_MALFORMED
+  } else {
+    p +% 4u64 +% v
+  }
+
+// cols[k], cols[k + 1] = at, n when cols has them
+private inline fun setSpan(cols: &mut Slice<U64>, k: U64, at: U64, n: U64) {
+  if (k < cols.len && 1u64 < cols.len - k) {
+    cols[k] = at
+    cols[k +% 1u64] = n
+  }
+}
+
+// Reads the n values of b[at, end) (a DataRow's columns, a Bind's parameters: the same form).
+// cols[2 i], cols[2 i + 1] = the offset and length of value i, NULL_LEN for NULL, as far as
+// cols reaches. 0 when they fill the range exactly, else E_MALFORMED.
+internal fun readValues(b: &Bytes, at: U64, end: U64, n: U64, cols: &mut Slice<U64>): U64 {
+  if (at > end || end > b.len) { return E_MALFORMED }
+  var p = at
+  var k = 0u64
+  for (i in 0u64 until n) {
+    val v = rd32(b, p)
+    val next = valueNext(p, end, v)
+    if (isErr(next)) { return E_MALFORMED }
+    setSpan(cols, k, p +% 4u64, if (v == 0xFFFF_FFFFu64) { NULL_LEN } else { v })
+    k = k +% 2u64
+    p = next
+  }
+  if (p == end) { 0u64 } else { E_MALFORMED }
+}
+
+// ---- bodies ---------------------------------------------------------------------------------
+
+// n Strings at p, then nothing: 0 or E_MALFORMED.
+internal fun checkStrings(b: &Bytes, at: U64, end: U64, n: U64): U64 {
+  var p = at
+  for (i in 0u64 until n)
+    invariant (p >= at)
+  {
+    val z = stringEnd(b, p, end)
+    if (z >= end) { return E_MALFORMED }
+    p = z +% 1u64
+  }
+  if (p == end) { 0u64 } else { E_MALFORMED }
+}
+
+// n field descriptions (a String and 18 bytes each) fill b[at, end): 0 or E_MALFORMED.
+internal fun checkFields(b: &Bytes, at: U64, end: U64, n: U64): U64 {
+  var p = at
+  for (i in 0u64 until n) {
+    val z = stringEnd(b, p, end)
+    if (z >= end || end -% z < 19u64) { return E_MALFORMED }
+    p = z +% 19u64
+  }
+  if (p == end) { 0u64 } else { E_MALFORMED }
+}
+
+// The field `code` of an ErrorResponse or NoticeResponse body b[at, end): the offset of its
+// value; `end` when it has none; E_MALFORMED when the body is not fields and a zero byte. The
+// whole body is read for a code of 0, which no field has.
+internal fun findField(b: &Bytes, at: U64, end: U64, code: U64): U64 {
+  var p = at
+  while (p < end)
+    decreases (end -% p)
+  {
+    val c = rd8(b, p)
+    if (c == 0u64) { return if (p +% 1u64 == end) { end } else { E_MALFORMED } }
+    if (c == code) { return p +% 1u64 }
+    val z = stringEnd(b, p +% 1u64, end)
+    if (z >= end || z <= p) { return E_MALFORMED }
+    p = z +% 1u64
+  }
+  E_MALFORMED
+}
+
+// Does the String at `at` start with the 5 bytes "FATAL" or "PANIC", and end there?
+internal fun isLast(b: &Bytes, at: U64): Bool {
+  val w = rd32(b, at)
+  (w == 0x4641_5441u64 && rd16(b, at +% 4u64) == 0x4C00u64)
+    || (w == 0x5041_4E49u64 && rd16(b, at +% 4u64) == 0x4300u64)
+}
+
+// Is the ErrorResponse body b[at, end) the session's last message? Its severity says so: the
+// field V, never translated, or S from a server that sends no V.
+internal fun errorEnds(b: &Bytes, at: U64, end: U64): Bool {
+  val v = findField(b, at, end, 86u64)
+  if (v < end) { return isLast(b, v) }
+  val s = findField(b, at, end, 83u64)
+  s < end && isLast(b, s)
+}
+
+private inline fun set3(ev: &mut Array<U64, 12>, a: U64, x: U64, y: U64) {
+  ev[EV_A] = a
+  ev[EV_B] = x
+  ev[EV_C] = y
+}
+
+// An Authentication* body: its code, then the offset and length of its data.
+internal fun readAuth(b: &Bytes, p: U64, e: U64, ev: &mut Array<U64, 12>): U64 {
+  val code = rd32(b, p)
+  val n = e -% p -% 4u64
+  set3(ev, code, p +% 4u64, n)
+  if (code == AUTH_SASL_CONTINUE || code == AUTH_SASL_FINAL) { return 0u64 }
+  if (code == AUTH_GSS_CONTINUE) { return 0u64 }
+  if (code == AUTH_MD5) { return if (n == 4u64) { 0u64 } else { E_MALFORMED } }
+  if (code == AUTH_SASL) {
+    // names, then an empty one: the span leaves the last zero byte out
+    var q = p +% 4u64
+    while (q < e)
+      decreases (e -% q)
+    {
+      val z = stringEnd(b, q, e)
+      if (z >= e || z < q) { return E_MALFORMED }
+      if (z == q) {
+        ev[EV_C] = n -% 1u64
+        return if (z +% 1u64 == e) { 0u64 } else { E_MALFORMED }
+      }
+      q = z +% 1u64
+    }
+    return E_MALFORMED
+  }
+  if (code != AUTH_OK && code != AUTH_CLEARTEXT && code != AUTH_GSS && code != AUTH_SSPI) {
+    return E_UNSUPPORTED
+  }
+  if (n == 0u64) { 0u64 } else { E_MALFORMED }
+}
+
+// The body b[p, e) of a message of type `tag` whose length fits it, into ev's last three
+// words and, for a DataRow, cols; 0 or an error.
+internal fun readBody(b: &Bytes, p: U64, e: U64, tag: U64, ev: &mut Array<U64, 12>,
+  cols: &mut Slice<U64>): U64 {
+  if (tag == MSG_ROW) {
+    val n = rd16(b, p)
+    set3(ev, n, 0u64, 0u64)
+    return readValues(b, p +% 2u64, e, n, cols)
+  }
+  set3(ev, 0u64, 0u64, 0u64)
+  if (tag == MSG_READY) {
+    val s = rd8(b, p)
+    ev[EV_A] = s
+    return if (s == 73u64 || s == 84u64 || s == 69u64) { 0u64 } else { E_MALFORMED }
+  }
+  if (tag == MSG_COMPLETE) {
+    ev[EV_A] = e -% p -% 1u64
+    return if (stringEnd(b, p, e) +% 1u64 == e) { 0u64 } else { E_MALFORMED }
+  }
+  if (tag == MSG_ERROR || tag == MSG_NOTICE) {
+    if (isErr(findField(b, p, e, 0u64))) { return E_MALFORMED }
+    val c = findField(b, p, e, 67u64)
+    if (c < e) { set3(ev, c, stringEnd(b, c, e) -% c, 0u64) }
+    if (tag == MSG_ERROR && errorEnds(b, p, e)) { ev[EV_C] = 1u64 }
+    return 0u64
+  }
+  if (tag == MSG_FIELDS) {
+    val n = rd16(b, p)
+    ev[EV_A] = n
+    return checkFields(b, p +% 2u64, e, n)
+  }
+  if (tag == MSG_PARAMS) {
+    val n = rd16(b, p)
+    ev[EV_A] = n
+    return if (e -% p -% 2u64 == 4u64 *% n) { 0u64 } else { E_MALFORMED }
+  }
+  if (tag == MSG_PARAMETER) {
+    val z = stringEnd(b, p, e)
+    if (z >= e) { return E_MALFORMED }
+    set3(ev, z -% p, z +% 1u64, e -% z -% 2u64)
+    return checkStrings(b, z +% 1u64, e, 1u64)
+  }
+  if (tag == MSG_NOTIFY) {
+    val z = stringEnd(b, p +% 4u64, e)
+    if (z >= e) { return E_MALFORMED }
+    set3(ev, rd32(b, p), z +% 1u64, e -% z -% 2u64)
+    return checkStrings(b, z +% 1u64, e, 1u64)
+  }
+  if (tag == MSG_AUTH) { return readAuth(b, p, e, ev) }
+  if (tag == MSG_KEY) {
+    set3(ev, rd32(b, p), p +% 4u64, 4u64)
+    return 0u64
+  }
+  if (tag == MSG_VERSION) {
+    val n = rd32(b, p +% 4u64)
+    set3(ev, rd32(b, p), n, 0u64)
+    return checkStrings(b, p +% 8u64, e, n)
+  }
+  0u64
+}
+
+// ---- one message ----------------------------------------------------------------------------
+
+// The default for a limit of 0; a limit the caller chose must be in range.
+private inline fun limitOf(limit: U64, default: U64): U64 =
+  if (limit == 0u64) { default } else { limit }
+internal fun limitOk(limit: U64): Bool = limit >= LIMIT_MIN && limit <= INT32_MAX
+
+// A power of two from QUEUE_MIN to QUEUE_MAX?
+internal fun capOk(cap: U64): Bool =
+  cap >= QUEUE_MIN && cap <= QUEUE_MAX && (cap & (cap -% 1u64)) == 0u64
+
+internal fun initState(st: &mut Array<U64, 24>, q: &mut Slice<U64>, accept: U64, early: U64,
+  limit: U64): U64 {
+  st.fill(0u64)
+  val a = limitOf(early, LIMIT_EARLY)
+  val z = limitOf(limit, LIMIT_READY)
+  if (!capOk(q.len) || !acceptOk(accept) || !limitOk(a) || !limitOk(z)) { return E_ARG }
+  q.fill(0u64)
+  st[ST_MAGIC] = ST_MAGIC_V
+  st[ST_PHASE] = PH_AUTH
+  st[ST_EARLY] = a
+  st[ST_LIMIT] = z
+  st[ST_CAP] = q.len
+  st[ST_HEAD] = 1u64
+  st[ST_TAIL] = 1u64
+  st[ST_ACCEPT] = accept
+  st[ST_GROUP] = 1u64
+  st[ST_FLUSHED] = 1u64
+  0u64
+}
+
+private inline fun noEvent(ev: &mut Array<U64, 12>, need: U64) {
+  ev[EV_KIND] = MSG_NONE
+  ev[EV_A] = need
+}
+
+// Ends the connection with error r.
+private fun fail(st: &mut Array<U64, 24>, ev: &mut Array<U64, 12>, r: U64): U64 {
+  st[ST_ERR] = r
+  st[ST_PHASE] = PH_ENDED
+  ev[EV_KIND] = MSG_NONE
+  r
+}
+
+private inline fun answers(ev: &mut Array<U64, 12>, req: U64, done: U64) {
+  ev[EV_REQ] = req
+  ev[EV_DONE] = done
+}
+
+// What an ErrorResponse says of request r, 0 for none: the message that failed (for the
+// server's last words, the oldest without its reply) and the group.
+private fun failedAt(st: &Array<U64, 24>, q: &Slice<U64>, r: U64, ev: &mut Array<U64, 12>) {
+  val w = if (r == 0u64) { 0u64 } else { entry(q, r, st[ST_CAP]) }
+  ev[EV_STEP] = stepMessage(wordStep(w))
+  ev[EV_STEP_AT] = if (r == 0u64) { 0u64 } else { wordPlace(w) }
+  ev[EV_GROUP] = if (r == 0u64) { 0u64 } else { st[ST_GROUP] }
+}
+
+// The oldest request that is not reported over, or 0.
+internal fun oldestOf(head: U64, tail: U64, over: U64): U64 =
+  if (tail -% head > over) { head +% over } else { 0u64 }
+
+// Moves the queue to the Sync the server stopped skipping at: its request becomes the oldest,
+// with only the Sync left, and the requests skipped are noted. False when no Sync is queued.
+private fun endSkipping(st: &mut Array<U64, 24>, q: &mut Slice<U64>): Bool {
+  val head = st[ST_HEAD]
+  val tail = st[ST_TAIL]
+  val cap = st[ST_CAP]
+  val r = syncAhead(q, head, tail, cap)
+  if (r >= tail) { return false }
+  val w = entry(q, r, cap)
+  st[ST_SKIP_N] = skippedCount(head, r, w)
+  st[ST_SKIP_FROM] = if (st[ST_SKIP_N] == 0u64) { 0u64 } else { head +% 1u64 }
+  st[ST_HEAD] = r
+  st[ST_OVER] = 0u64
+  setEntry(q, r, cap, (w & TOTAL_MASK) | STEP_SYNC)
+  true
+}
+
+// Matches a reply of type `tag` with the oldest request: 0, with ev's EV_REQ and EV_DONE, or
+// E_UNEXPECTED with nothing changed but the skipping ended.
+internal fun matchReply(st: &mut Array<U64, 24>, q: &mut Slice<U64>, tag: U64,
+  ev: &mut Array<U64, 12>): U64 {
+  if (st[ST_HEAD] == st[ST_TAIL]) { return E_UNEXPECTED }
+  val cap = st[ST_CAP]
+  if (wordStep(entry(q, st[ST_HEAD], cap)) == STEP_SKIPPING) {
+    if ((tag != MSG_READY && tag != MSG_ERROR) || !endSkipping(st, q)) { return E_UNEXPECTED }
+  }
+  val r = st[ST_HEAD]
+  val w = entry(q, r, cap)
+  val s = stepNext(wordStep(w), tag)
+  if (s == STEP_BAD) { return E_UNEXPECTED }
+  if (tag == MSG_ERROR) { failedAt(st, q, r, ev) }
+  val next = wordNext(w, s)
+  if (next != w) { setEntry(q, r, cap, next) }
+  if (wordDone(next)) {
+    st[ST_HEAD] = r +% 1u64
+    st[ST_PLACE] = 0u64
+    if (tag == MSG_READY) { st[ST_GROUP] = r +% 1u64 }
+    answers(ev, r, 1u64)
+  } else if (s == STEP_SKIPPING && !wordSyncs(next)) {
+    st[ST_OVER] = 1u64
+    answers(ev, r, 1u64)
+  } else {
+    st[ST_PLACE] = wordPlace(next)
+    answers(ev, r, 0u64)
+  }
+  0u64
+}
+
+// Could a message of type `tag` fit the oldest request, before its body is read? (An
+// ErrorResponse always could: it may be the server's last.)
+private inline fun replyFits(st: &Array<U64, 24>, q: &Slice<U64>, tag: U64): Bool {
+  if (tag == MSG_ERROR) { return true }
+  if (st[ST_HEAD] == st[ST_TAIL]) { return false }
+  val step = wordStep(entry(q, st[ST_HEAD], st[ST_CAP]))
+  if (step == STEP_SKIPPING) { tag == MSG_READY } else { stepNext(step, tag) != STEP_BAD }
+}
+
+// Is `tag` a message of a sub-protocol this library does not speak: COPY (G H W d c) or a
+// function call (V)?
+internal fun isUnsupported(tag: U64): Bool = tag == 71u64 || tag == 72u64 || tag == 87u64
+  || tag == 100u64 || tag == 99u64 || tag == 86u64
+
+// Can a message be read? 0, the error that ended the connection, E_STATE, or E_ARG for a range
+// outside the buffer (of size bytes) or a queue that is not the state's.
+internal inline fun nextGate(
+  magic: U64,
+  err: U64,
+  at: U64,
+  end: U64,
+  size: U64,
+  qlen: U64,
+  cap: U64
+): U64 =
+  if (magic != ST_MAGIC_V) {
+    E_STATE
+  } else if (err != 0u64) {
+    err
+  } else if (at > end || end > size || qlen != cap) {
+    E_ARG
+  } else {
+    0u64
+  }
+
+// Reads the message at b[at, end): its size, 0 when bytes are missing, or an error.
+internal fun nextMessage(st: &mut Array<U64, 24>, q: &mut Slice<U64>, b: &Bytes, at: U64, end: U64,
+  ev: &mut Array<U64, 12>, cols: &mut Slice<U64>): U64 {
+  val g = nextGate(st[ST_MAGIC], st[ST_ERR], at, end, b.len, q.len, st[ST_CAP])
+  if (g != 0u64) { return g }
+  if (end -% at < 5u64) {
+    noEvent(ev, 5u64)
+    return 0u64
+  }
+  val ph = st[ST_PHASE]
+  val tag = rd8(b, at)
+  val n = rd32(b, at +% 1u64)
+  val size = frameCheck(end -% at, n, if (ph == PH_AUTH) { st[ST_EARLY] } else { st[ST_LIMIT] })
+  if (isErr(size)) { return fail(st, ev, size) }
+  val async = ph == PH_READY && isAsync(tag)
+  if (!async && (!phaseFits(ph, tag) || (ph == PH_READY && !replyFits(st, q, tag)))) {
+    return fail(st, ev, if (isUnsupported(tag)) { E_UNSUPPORTED } else { E_UNEXPECTED })
+  }
+  if (!lengthFits(tag, n)) { return fail(st, ev, E_MALFORMED) }
+  if (size == 0u64) {
+    noEvent(ev, n +% 1u64)
+    return 0u64
+  }
+  val p = at +% 5u64
+  val d = readBody(b, p, at +% size, tag, ev, cols)
+  if (isErr(d)) { return fail(st, ev, d) }
+  ev[EV_KIND] = tag
+  ev[EV_AT] = p
+  ev[EV_LEN] = size -% 5u64
+  if (tag == MSG_ROW) {                            // replyFits held: the word stays as it is
+    answers(ev, st[ST_HEAD], 0u64)                 // (law row_keeps_word)
+    return size
+  }
+  answers(ev, 0u64, 0u64)
+  if (async) { return size }
+  if (ph != PH_READY) {
+    if (tag == MSG_AUTH) {
+      if (!authFits(st[ST_AUTH], ev[EV_A])) { return fail(st, ev, E_UNEXPECTED) }
+      if (!authAccepted(st[ST_ACCEPT], st[ST_AUTH], ev[EV_A])) { return fail(st, ev, E_AUTH) }
+      if (ev[EV_A] != AUTH_OK) { st[ST_AUTH] = ev[EV_A] }
+      if (ev[EV_A] == AUTH_OK) { ev[EV_B] = st[ST_AUTH] }
+    }
+    st[ST_PHASE] = phaseNext(ph, tag, ev[EV_A])
+    if (tag == MSG_ERROR) {                        // of any severity: there is no session
+      ev[EV_C] = 1u64
+      failedAt(st, q, 0u64, ev)
+      st[ST_ERR] = E_ENDED
+    }
+  } else if (tag == MSG_ERROR && ev[EV_C] == 1u64) {
+    ev[EV_REQ] = oldestOf(st[ST_HEAD], st[ST_TAIL], st[ST_OVER])
+    failedAt(st, q, ev[EV_REQ], ev)
+    st[ST_PHASE] = PH_ENDED
+    st[ST_ERR] = E_ENDED
+  } else {
+    val m = matchReply(st, q, tag, ev)
+    if (isErr(m)) { return fail(st, ev, m) }
+    if (tag == MSG_READY) {
+      ev[EV_B] = st[ST_SKIP_FROM]
+      ev[EV_C] = st[ST_SKIP_N]
+      st[ST_SKIP_FROM] = 0u64
+      st[ST_SKIP_N] = 0u64
+    }
+  }
+  if (tag == MSG_READY) { st[ST_STATUS] = ev[EV_A] }
+  size
+}
+
+// The server's answer to SSLRequest, a single byte, at b[at, end): 1 for S, 2 for N, 0 when it
+// is not there yet. E_REFUSED for an ErrorResponse (its text is not to be shown: the server is
+// not authenticated, CVE-2024-10977). E_UNEXPECTED for another byte, or for bytes after the
+// answer, which nobody honest sends (CVE-2021-23222).
+internal fun sslAnswer(b: &Bytes, at: U64, end: U64): U64 {
+  if (at > end || end > b.len) { return E_ARG }
+  if (at == end) { return 0u64 }
+  val c = rd8(b, at)
+  if (c == 69u64) { return E_REFUSED }
+  if (end -% at != 1u64) { return E_UNEXPECTED }
+  if (c == 83u64) { 1u64 } else if (c == 78u64) { 2u64 } else { E_UNEXPECTED }
+}
+
+// ---- parts of a body ------------------------------------------------------------------------
+
+// v = the offset and length of the String at `at`, inside b[at, end); the offset after its zero
+// byte, or E_NULL when no zero byte ends it.
+internal fun stringAt(b: &Bytes, at: U64, end: U64, v: &mut Array<U64, 2>): U64 {
+  if (at > end || end > b.len) { return E_ARG }
+  val z = stringEnd(b, at, end)
+  if (z >= end) { return E_NULL }
+  v[0u64] = at
+  v[1u64] = z -% at
+  z +% 1u64
+}
+
+// v = the offset and length of field `code` of an error body at b[at, at + n): 0, E_NULL when
+// it is not there, E_MALFORMED.
+internal fun errorField(b: &Bytes, at: U64, n: U64, code: U64, v: &mut Array<U64, 2>): U64 {
+  if (at > b.len || n > b.len - at || code == 0u64) { return E_ARG }
+  val end = at +% n
+  val c = findField(b, at, end, code)
+  if (isErr(c)) { return E_MALFORMED }
+  if (c >= end) { return E_NULL }
+  if (isErr(stringAt(b, c, end, v))) { E_MALFORMED } else { 0u64 }
+}
+
+// v an Int16 or Int32 field, sign-extended to 64 bits
+internal fun signed16(v: U64): U64 = (v ^ 0x8000u64) -% 0x8000u64
+internal fun signed32(v: U64): U64 = (v ^ 0x8000_0000u64) -% 0x8000_0000u64
+
+// The field description at `at` of a RowDescription whose body ends at `end`; the offset of the
+// next one, or E_MALFORMED.
+internal fun fieldAt(b: &Bytes, at: U64, end: U64, f: &mut Array<U64, 8>): U64 {
+  if (at > end || end > b.len) { return E_ARG }
+  val z = stringEnd(b, at, end)
+  if (z >= end || end -% z < 19u64) { return E_MALFORMED }
+  f[FIELD_NAME] = at
+  f[FIELD_NAME_LEN] = z -% at
+  f[FIELD_TABLE] = rd32(b, z +% 1u64)
+  f[FIELD_COLUMN] = signed16(rd16(b, z +% 5u64))
+  f[FIELD_TYPE] = rd32(b, z +% 7u64)
+  f[FIELD_TYPE_LEN] = signed16(rd16(b, z +% 11u64))
+  f[FIELD_TYPE_MOD] = signed32(rd32(b, z +% 13u64))
+  f[FIELD_FORMAT] = rd16(b, z +% 17u64)
+  z +% 19u64
+}

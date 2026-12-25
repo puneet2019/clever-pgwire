@@ -1,0 +1,9 @@
+[package]
+name = "rowsbench"
+
+[deps]
+pgwire = { path = "../.." }
+
+[[bin]]
+name = "rowsbench"
+entry = "main.clvr"

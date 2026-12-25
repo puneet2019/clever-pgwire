@@ -1,0 +1,120 @@
+package pgwire
+
+// Many DataRows in one call: pgwire_rows (docs/DESIGN.md "Many rows"). It takes the whole
+// DataRows of exactly `width` columns that stand in a row at buf[at, end), as many as spans has
+// room for, and stops before anything else without judging it: a message that is not whole, a
+// row of another width or one that breaks its format, an ErrorResponse, a CommandComplete, a
+// row when no row can come. What pgwire_next says of it, it says on the next call.
+//
+// Every row it takes passes what pgwire_next checks of a DataRow: the phase, that the oldest
+// request is at a step that takes rows, the length field against the limit, the format of the
+// body to its last byte. A DataRow never changes the reply queue (law row_keeps_word), so the
+// state is only read and the call cannot change it. Each row is read twice, once to see that it
+// is whole and once to write its spans, so that spans keeps what it held behind the last row
+// that was taken. Nothing is allocated.
+
+// ---- limits ---------------------------------------------------------------------------------
+
+internal const WIDTH_MAX: U64 = 65535u64             // columns: an Int16 count
+internal const SPAN_MAX: U64 = 0xFFFF_FFFFu64        // the greatest offset from `at` in a U32
+const NULL_SPAN: U32 = 0xFFFF_FFFFu32                // the length word of a NULL column in spans
+
+// ---- one row --------------------------------------------------------------------------------
+
+// Is there room in a slice of len words, k of them used, for w2 more?
+internal inline fun rowRoom(k: U64, w2: U64, len: U64): Bool = k <= len && w2 <= len -% k
+
+// Can a DataRow be the reply at step `step` of the oldest request? The step of pgwire_next's
+// replyFits, spelled out (law rows_step_is_next).
+internal inline fun rowStep(step: U64): Bool = step == STEP_EXECUTE || step == STEP_QUERY_ROWS
+
+// The size of the message whose length field is n, `avail` bytes of which are there, when its
+// Int16 count `count` is `width` and pgwire_next would take it as a whole DataRow as far as the
+// header goes; else 0. The columns are not looked at.
+internal inline fun rowSize(avail: U64, n: U64, count: U64, width: U64, limit: U64): U64 =
+  if (n < 6u64 || n > limit || avail < n +% 1u64 || count != width) { 0u64 } else { n +% 1u64 }
+
+// valueNext, written again here, so that pgwire_next's loop stays its only caller, as it was
+// before this file (law col_next_is_value_next).
+internal inline fun colNext(p: U64, end: U64, v: U64): U64 =
+  if (p > end || end -% p < 4u64) {
+    E_MALFORMED
+  } else if (v == 0xFFFF_FFFFu64) {
+    p +% 4u64
+  } else if (v > end -% p -% 4u64) {
+    E_MALFORMED
+  } else {
+    p +% 4u64 +% v
+  }
+
+// Where the value after the length field at p, which says v, ends, once colNext has found it
+// inside the row (law col_skip_is_value_next).
+internal inline fun colSkip(p: U64, v: U64): U64 =
+  p +% 4u64 +% (if (v == 0xFFFF_FFFFu64) { 0u64 } else { v })
+
+// spans[k], spans[k + 1] = off, n when both are inside spans
+private inline fun putSpan(spans: &mut Slice<U32>, k: U64, off: U64, n: U64) {
+  if (k < spans.len && 1u64 < spans.len -% k) {
+    spans[k] = off.truncU32()
+    spans[k +% 1u64] = n.truncU32()
+  }
+}
+
+// ---- many rows ------------------------------------------------------------------------------
+
+// The bytes of the DataRows read at b[at, end), 0 for none; the state is the same as after
+// pgwire_next had read each of them. ev is written only for a result above 0.
+internal fun nextRows(st: &Array<U64, 24>, q: &Slice<U64>, b: &Bytes, at: U64, end: U64,
+  ev: &mut Array<U64, 12>, spans: &mut Slice<U32>, width: U64): U64 {
+  // the cheapest refusals first: the next message is no DataRow, or there is no room for a row
+  if (at >= end || rd8(b, at) != MSG_ROW || width > WIDTH_MAX) { return 0u64 }
+  val w2 = width *% 2u64
+  if (!rowRoom(0u64, w2, spans.len)) { return 0u64 }
+  if (nextGate(st[ST_MAGIC], st[ST_ERR], at, end, b.len, q.len, st[ST_CAP]) != 0u64) { return 0u64 }
+  val head = st[ST_HEAD]
+  if (st[ST_PHASE] != PH_READY || head == st[ST_TAIL]
+      || !rowStep(wordStep(entry(q, head, st[ST_CAP])))) { return 0u64 }
+  val limit = st[ST_LIMIT]
+  var p = at
+  var k = 0u64
+  var rows = 0u64
+  while (p < end)
+    decreases (end -% p)
+  {
+    if (!rowRoom(k, w2, spans.len) || rd8(b, p) != MSG_ROW) { break }
+    val size = rowSize(end -% p, rd32(b, p +% 1u64), rd16(b, p +% 5u64), width, limit)
+    val e = p +% size
+    if (size == 0u64 || e <= p || e > end || e -% at > SPAN_MAX) { break }
+    // first the columns are read to see that they fill the row, and nothing is written
+    var v = p +% 7u64
+    for (c in 0u64 until width) {
+      val nx = colNext(v, e, rd32(b, v))
+      if (isErr(nx)) { v = nx; break }
+      v = nx
+    }
+    if (v != e) { break }
+    // then their spans, with no check left to make: a NULL's length word 0xFFFFFFFF is the Int32
+    // it came as
+    var u = p +% 7u64
+    var j = k
+    for (c in 0u64 until width) {
+      val x = rd32(b, u)
+      putSpan(spans, j, u +% 4u64 -% at, x)
+      j = j +% 2u64
+      u = colSkip(u, x)
+    }
+    p = e
+    k = k +% w2
+    rows = rows +% 1u64
+  }
+  if (rows == 0u64) { return 0u64 }
+  ev[EV_KIND] = MSG_ROW
+  ev[EV_REQ] = head
+  ev[EV_DONE] = 0u64
+  ev[EV_AT] = at
+  ev[EV_LEN] = p -% at
+  ev[EV_A] = width
+  ev[EV_B] = rows
+  ev[EV_C] = 0u64
+  p -% at
+}

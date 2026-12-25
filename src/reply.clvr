@@ -1,0 +1,321 @@
+package pgwire
+
+// The reply queue: which request each reply answers (PostgreSQL 17 documentation, 53.2.3
+// "Extended Query" and 53.2.4 "Pipelining"). docs/DESIGN.md "The reply queue".
+//
+// A request is the messages the caller sends in one pgwire_track: one queue entry, a word of
+// steps, 5 bits each, the oldest lowest, one for each message that has a reply, and in the top
+// 4 bits their number. The server answers in order, so a reply belongs to the lowest step of
+// the oldest entry or to nothing. Requests are numbered from 1; request r is entry r % capacity.
+//
+// Sync and Query end a request. After an error in an extended-query message the server
+// discards messages until a Sync, so what is queued before that Sync gets no reply; the
+// ReadyForQuery of that Sync says which requests were skipped.
+//
+// The functions of one word are single expressions, without `return`, for laws.clvr.
+
+// ---- steps ----------------------------------------------------------------------------------
+
+internal const STEP_NONE: U64 = 0u64          // no step: the request is answered
+internal const STEP_PARSE: U64 = 1u64         // ParseComplete
+internal const STEP_BIND: U64 = 2u64          // BindComplete
+internal const STEP_STATEMENT: U64 = 3u64     // Describe S: ParameterDescription, then
+internal const STEP_PORTAL: U64 = 4u64        // Describe P (and S): RowDescription or NoData
+internal const STEP_EXECUTE: U64 = 5u64       // DataRow.., CommandComplete, Empty.. or Suspended
+internal const STEP_CLOSE: U64 = 6u64         // CloseComplete
+internal const STEP_SYNC: U64 = 7u64          // ReadyForQuery
+internal const STEP_QUERY: U64 = 8u64         // results, then ReadyForQuery
+internal const STEP_QUERY_ROWS: U64 = 9u64    // after a RowDescription: DataRow.., CommandComplete
+internal const STEP_QUERY_FAILED: U64 = 10u64  // after an error: ReadyForQuery
+internal const STEP_SYNC_FAILED: U64 = 11u64  // after an error in Sync: ReadyForQuery
+internal const STEP_SKIPPING: U64 = 12u64     // after an error: the next Sync's ReadyForQuery
+internal const STEP_BAD: U64 = 31u64          // the reply does not fit; 13 to 30 are free
+
+// The step a frontend message adds, from its type byte and the byte after its length (which
+// tells a statement from a portal): STEP_NONE for Flush, STEP_BAD for a message that has no
+// place here (COPY, authentication, Terminate).
+internal fun stepOf(tag: U64, kind: U64): U64 =
+  if (tag == 66u64) {                            // B
+    STEP_BIND
+  } else if (tag == 69u64) {                     // E
+    STEP_EXECUTE
+  } else if (tag == 83u64) {                     // S
+    STEP_SYNC
+  } else if (tag == 80u64) {                     // P
+    STEP_PARSE
+  } else if (tag == 68u64 && kind == 83u64) {    // D S
+    STEP_STATEMENT
+  } else if (tag == 68u64 && kind == 80u64) {    // D P
+    STEP_PORTAL
+  } else if (tag == 67u64 && (kind == 83u64 || kind == 80u64)) {  // C
+    STEP_CLOSE
+  } else if (tag == 81u64) {                     // Q
+    STEP_QUERY
+  } else if (tag == 72u64) {                     // H
+    STEP_NONE
+  } else {
+    STEP_BAD
+  }
+
+// The step after reply `tag` to `step`: STEP_NONE when the step is answered, STEP_BAD when the
+// reply does not fit. STEP_SKIPPING fits nothing here: syncAhead finds its Sync.
+internal fun stepNext(step: U64, tag: U64): U64 =
+  if (step == STEP_EXECUTE) {
+    if (tag == MSG_ROW) {
+      STEP_EXECUTE
+    } else if (tag == MSG_COMPLETE || tag == MSG_EMPTY || tag == MSG_SUSPENDED) {
+      STEP_NONE
+    } else if (tag == MSG_ERROR) {
+      STEP_SKIPPING
+    } else {
+      STEP_BAD
+    }
+  } else if (step >= STEP_PARSE && step <= STEP_CLOSE) {
+    if (tag == MSG_ERROR) {
+      STEP_SKIPPING
+    } else if (step == STEP_STATEMENT && tag == MSG_PARAMS) {
+      STEP_PORTAL
+    } else if ((step == STEP_PARSE && tag == MSG_PARSED) || (step == STEP_BIND && tag == MSG_BOUND)
+        || (step == STEP_PORTAL && (tag == MSG_FIELDS || tag == MSG_NO_DATA))
+        || (step == STEP_CLOSE && tag == MSG_CLOSED)) {
+      STEP_NONE
+    } else {
+      STEP_BAD
+    }
+  } else if (step == STEP_SYNC) {
+    if (tag == MSG_READY) {
+      STEP_NONE
+    } else if (tag == MSG_ERROR) {
+      STEP_SYNC_FAILED
+    } else {
+      STEP_BAD
+    }
+  } else if (step == STEP_QUERY) {
+    if (tag == MSG_FIELDS) {
+      STEP_QUERY_ROWS
+    } else if (tag == MSG_COMPLETE || tag == MSG_EMPTY) {
+      STEP_QUERY
+    } else if (tag == MSG_READY) {
+      STEP_NONE
+    } else if (tag == MSG_ERROR) {
+      STEP_QUERY_FAILED
+    } else {
+      STEP_BAD
+    }
+  } else if (step == STEP_QUERY_ROWS) {
+    // a second RowDescription: a rule added a SELECT to the statement, and its rows come first
+    if (tag == MSG_ROW || tag == MSG_FIELDS) {
+      STEP_QUERY_ROWS
+    } else if (tag == MSG_COMPLETE) {
+      STEP_QUERY
+    } else if (tag == MSG_ERROR) {
+      STEP_QUERY_FAILED
+    } else {
+      STEP_BAD
+    }
+  } else if ((step == STEP_QUERY_FAILED || step == STEP_SYNC_FAILED) && tag == MSG_READY) {
+    STEP_NONE
+  } else {
+    STEP_BAD
+  }
+
+// The type byte of the message whose reply step `step` waits for; a request that skips has only
+// its Sync left. 0 for no step.
+internal fun stepMessage(step: U64): U64 =
+  if (step == STEP_PARSE) {
+    80u64
+  } else if (step == STEP_BIND) {
+    66u64
+  } else if (step == STEP_STATEMENT || step == STEP_PORTAL) {
+    68u64
+  } else if (step == STEP_EXECUTE) {
+    69u64
+  } else if (step == STEP_CLOSE) {
+    67u64
+  } else if (step >= STEP_QUERY && step <= STEP_QUERY_FAILED) {
+    81u64
+  } else if (step == STEP_SYNC || step == STEP_SYNC_FAILED || step == STEP_SKIPPING) {
+    83u64
+  } else {
+    0u64
+  }
+
+// ---- a request's word -----------------------------------------------------------------------
+
+internal const STEPS_MASK: U64 = 0x0FFF_FFFF_FFFF_FFFFu64  // 12 steps of 5 bits
+internal const TOTAL_MASK: U64 = 0xF000_0000_0000_0000u64  // how many there were at first
+
+internal fun wordStep(w: U64): U64 = w & 31u64
+internal fun wordDone(w: U64): Bool = (w & STEPS_MASK) == 0u64
+internal fun wordTotal(w: U64): U64 = w >> 60u64
+
+// w after its lowest step became `s`
+internal fun wordNext(w: U64, s: U64): U64 =
+  if (s == STEP_NONE) {
+    (w & TOTAL_MASK) | ((w & STEPS_MASK) >> 5u64)
+  } else {
+    (w & 0xFFFF_FFFF_FFFF_FFE0u64) | (s & 31u64)
+  }
+
+// The place of the highest step not NONE, from 0; the bit's number divided by 5, which is
+// n * 13 / 64 for every n below 60.
+private inline fun topOf(steps: U64): U64 = ((63u64 -% clz(steps).toU64()) *% 13u64) >> 6u64
+
+// How many steps of w are left.
+internal fun wordLeft(w: U64): U64 =
+  if (wordDone(w)) { 0u64 } else { topOf(w & STEPS_MASK) +% 1u64 }
+
+// the last step of w; STEP_NONE when none is left
+internal fun wordLast(w: U64): U64 =
+  if (wordDone(w)) {
+    STEP_NONE
+  } else {
+    ((w & STEPS_MASK) >> ((5u64 *% topOf(w & STEPS_MASK)) & 63u64)) & 31u64
+  }
+
+// Does w wait for a Sync's ReadyForQuery?
+internal fun wordSyncs(w: U64): Bool = wordLast(w) == STEP_SYNC
+
+// The place in its request, from 0, of the message whose reply w waits for; for a request that
+// skips, of its Sync.
+internal fun wordPlace(w: U64): U64 =
+  if (wordStep(w) == STEP_SKIPPING) { wordTotal(w) -% 1u64 } else { wordTotal(w) -% wordLeft(w) }
+
+// The requests an error in request `failed` made the server skip, when the Sync it stopped at
+// belongs to request `sync`, whose word is `w`: how many, from failed + 1. The Sync's own
+// request is one of them if it held more than the Sync.
+internal fun skippedCount(failed: U64, sync: U64, w: U64): U64 =
+  if (sync <= failed) {
+    0u64
+  } else if ((w & STEPS_MASK) == STEP_SYNC) {
+    sync -% failed -% 1u64
+  } else {
+    sync -% failed
+  }
+
+// ---- the queue ------------------------------------------------------------------------------
+
+// Does the request w fit in a queue of cap words that holds head .. tail - 1? The last free
+// word is kept for a request that ends in a Sync: after an error the server answers nothing
+// until the next Sync, so a queue full of requests without one could never empty.
+internal fun queueRoom(head: U64, tail: U64, cap: U64, w: U64): Bool =
+  tail -% head < (if (wordSyncs(w)) { cap } else { cap -% 1u64 })
+
+// the entry of request r
+internal inline fun slotOf(r: U64, cap: U64): U64 = r & (cap -% 1u64)
+
+internal inline fun entry(q: &Slice<U64>, r: U64, cap: U64): U64 {
+  val i = slotOf(r, cap)
+  if (i < q.len) { q[i] } else { 0u64 }
+}
+
+internal inline fun setEntry(q: &mut Slice<U64>, r: U64, cap: U64, w: U64) {
+  val i = slotOf(r, cap)
+  if (i < q.len) { q[i] = w }
+}
+
+// The first request from `head` on that waits for a Sync, or `tail`.
+internal fun syncAhead(q: &Slice<U64>, head: U64, tail: U64, cap: U64): U64
+  ensures result <= tail && (head > tail || head <= result)
+    proof by simp
+{
+  if (head >= tail) { return tail }
+  var found = tail
+  for (r in head until tail)
+    invariant (head <= found && found <= tail)
+  {
+    if (wordSyncs(entry(q, r, cap))) { found = r; break }
+  }
+  found
+}
+
+// ---- requests -------------------------------------------------------------------------------
+
+// The word of the messages at b[at, end): their steps in order; pushed = 1 and the steps
+// before the last Flush, Sync (its own included) or Query (the same), or 0 without one: the
+// server sends the replies to those without being asked again. E_ARG for anything but whole messages that may be sent now, with a Sync or Query
+// only as the last that has a reply; E_LONG for more than STEPS_MAX steps.
+internal fun wordOf(b: &Bytes, at: U64, end: U64, pushed: &mut Array<U64, 1>): U64 {
+  if (at > end || end > b.len) { return E_ARG }
+  var p = at
+  var w = 0u64
+  var k = 0u64                                   // the steps so far
+  var last = STEP_NONE
+  while (p < end)
+    decreases (end -% p)
+  {
+    val n = rd32(b, p +% 1u64)
+    if (end -% p < 5u64 || n < 4u64 || n > end -% p -% 1u64) { return E_ARG }
+    val tag = rd8(b, p)
+    val s = stepOf(tag, if (n > 4u64) { rd8(b, p +% 5u64) } else { 0u64 })
+    if (s == STEP_BAD || (s != STEP_NONE && last >= STEP_SYNC)) { return E_ARG }
+    if (s != STEP_NONE) {
+      if (k >= STEPS_MAX) { return E_LONG }
+      w = w | (s << ((5u64 *% k) & 63u64))
+      k = k +% 1u64
+      last = s
+    }
+    if (tag == 72u64 || s >= STEP_SYNC) { pushed[0u64] = k +% 1u64 }   // H; S and Q
+    p = p +% 1u64 +% n
+  }
+  w | (k << 60u64)
+}
+
+// Can a request be taken now? 0, the error that ended the connection, or E_STATE.
+internal fun trackGate(magic: U64, err: U64, phase: U64): U64 =
+  if (magic != ST_MAGIC_V) {
+    E_STATE
+  } else if (err != 0u64) {
+    err
+  } else if (phase != PH_READY) {
+    E_STATE
+  } else {
+    0u64
+  }
+
+// Queues the request the messages at b[at, end) make; its number, or 0 when none of them has a
+// reply (only Flush). On an error nothing is queued.
+internal fun trackRequest(st: &mut Array<U64, 24>, q: &mut Slice<U64>, b: &Bytes, at: U64,
+  end: U64): U64 {
+  val g = trackGate(st[ST_MAGIC], st[ST_ERR], st[ST_PHASE])
+  if (g != 0u64) { return g }
+  val cap = st[ST_CAP]
+  if (q.len != cap) { return E_ARG }
+  var pushed: Array<U64, 1> = [0; 1]
+  val w = wordOf(b, at, end, pushed)
+  if (isErr(w)) { return w }
+  val tail = st[ST_TAIL]
+  if (w == 0u64) {
+    if (pushed[0u64] != 0u64) {
+      st[ST_FLUSHED] = tail
+      st[ST_FLUSHED_AT] = 0u64
+    }
+    return 0u64
+  }
+  if (!queueRoom(st[ST_HEAD], tail, cap, w) || tail >= PGWIRE_ERR) { return E_FULL }
+  setEntry(q, tail, cap, w)
+  st[ST_TAIL] = tail +% 1u64
+  if (wordSyncs(w)) { st[ST_SYNCED] = tail }
+  if (pushed[0u64] != 0u64) {
+    st[ST_FLUSHED] = tail
+    st[ST_FLUSHED_AT] = pushed[0u64] -% 1u64
+  }
+  tail
+}
+
+// ---- what the caller waits for --------------------------------------------------------------
+
+// What the server will do next about a queue of requests head .. tail - 1, whose oldest is
+// reported over (over = 1) or not, and has `place` messages answered: WAIT_*. synced, flushed,
+// flushedAt: the state's words of those names.
+internal fun waitOf(head: U64, tail: U64, over: U64, place: U64, synced: U64, flushed: U64,
+  flushedAt: U64): U64 =
+  if (head == tail) {
+    WAIT_NOTHING
+  } else if (over == 1u64) {
+    if (synced > head) { WAIT_REPLY } else { WAIT_SYNC }
+  } else if (flushed > head || (flushed == head && place < flushedAt)) {
+    WAIT_REPLY
+  } else {
+    WAIT_FLUSH
+  }

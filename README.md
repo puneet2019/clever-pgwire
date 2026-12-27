@@ -1,7 +1,7 @@
 # clever-pgwire
 
 The client's side of the PostgreSQL frontend/backend protocol 3.0 as a sans-I/O engine in pure
-CleverLang 0.4 (0 C implementation files, 0 `unsafe` in `src/`).
+CleverLang 0.4.3 or later (0 C implementation files, 0 `unsafe` in `src/`).
 
 You own the socket and every buffer. The engine reads the server's messages where they lie in
 your receive buffer and gives offsets and lengths, copies nothing, and says which of your
@@ -191,7 +191,7 @@ what the writers write, is **tested, not proven**: against bytes from the docume
 of the server, a loop on `pgwire_next` as the model of `pgwire_rows`, and PostgreSQL 17.
 
 [docs/DESIGN.md](docs/DESIGN.md) lists what is proven, what is only tested, and what is neither.
-[BENCHMARKS.md](BENCHMARKS.md) has the speed of reading rows.
+[BENCHMARKS.md](BENCHMARKS.md) has the speed of reading rows. A program that loops `pgwire_next` itself builds with `clever build --cgu 1` if that loop matters (BENCHMARKS.md, "CleverLang 0.4.3").
 
 ## Build and verify
 

@@ -1,7 +1,7 @@
 # clever.lock (SPEC-v3 §8.4): the trust surface of every dependency this package
 # uses. Written by `clever lock --accept`; `clever build` fails when it differs.
 version 1
-toolchain clever sha256:1fd659ceac7d420d5bd6e2b28af00cf3ad26580989633ba69ee39e0f1d24c506
+toolchain clever sha256:8a291459cd842635a3b16fd9fcb286312df33279d0123bb269dcfd1214533d24
 dep pgwire
   def pgwire::ACCEPT_GSS const code=sha256:3252db4da867d1e487aeae12b3adf738cdaa45ef4d109decc8835313749d2269 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def pgwire::ACCEPT_MD5 const code=sha256:5bcc4fe3567b9fdd3cd1894d8f9e7f8d744b7cd2607247e7324e1886e0ffce59 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703

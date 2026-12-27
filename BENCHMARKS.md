@@ -1,9 +1,22 @@
 # Benchmarks
 
-One core of a shared virtual machine (Intel Haswell), CleverLang 0.4.2, `clever build --release`, `taskset`
+The figures in the tables below were measured on one core of a shared virtual machine (Intel Haswell) with CleverLang 0.4.2, `clever build --release`, `taskset`
 to one core, the best of 35 runs of each figure, and the range over five processes. Rows are 200,000 in one
 buffer; no socket. Those that read columns read every one with its accessor and check the sum. 23 and 24
-December 2026.
+December 2026. They are the figures of 0.4.2 and are kept as they were.
+
+## CleverLang 0.4.3
+
+On 0.4.3 a program is built in several modules by default, and no longer with ThinLTO, so a loop that calls `pgwire_next` across modules can be slower than before. `bench/rows` on an ARM64 Mac (Apple silicon, a
+container, `clever build --release`, five rounds each, medians, 0.4.2 and 0.4.3 in turn), 15-byte rows and 63-byte rows with every column read:
+
+| Row | 0.4.2 | 0.4.3, default build | 0.4.3, `--cgu 1` |
+|---|---:|---:|---:|
+| 15 bytes, 1 column | 5.4 ns | 7.1 ns | 5.4 ns |
+| 63 bytes, 5 columns | 11.3 ns | 12.6 ns | 10.9 ns |
+
+So **a program that loops `pgwire_next` itself builds with `clever build --cgu 1` if that loop matters**: with one codegen unit 0.4.3 gives what 0.4.2 gave, on ARM64 (not measured on x86-64). It is a speed switch, not a need.
+`pgwire_rows` is 3 to 6 per cent faster on 0.4.3 in the default build. The client `pgclient`, which calls pgwire from one module of its own, loses nothing (its own benchmark, `tests/run.sh --suite bench`, 0.277 s against 0.281 s for the cursor over 5 million rows).
 
 ## pgwire_next, one call a row
 

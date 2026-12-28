@@ -82,10 +82,16 @@ fun note(l: &mut Buf<U8>, b: &Bytes, ev: &Array<U64, 12>, cols: &Array<U64, 32>,
   l.push(k.truncU8())
   if (ev[EV_REQ] > base) { dec(l, ev[EV_REQ] - base) }
   if (ev[EV_DONE] == 1u64) { l.push(33u8) }
-  if (k == MSG_PARSED || k == MSG_BOUND || k == MSG_CLOSED || k == MSG_NO_DATA || k == MSG_SUSPENDED || k == MSG_EMPTY) { return }
+  if (k == MSG_PARSED || k == MSG_BOUND || k == MSG_CLOSED || k == MSG_NO_DATA || k == MSG_SUSPENDED || k == MSG_EMPTY || k == MSG_COPY_DONE) { return }
   l.push(40u8)
   if (k == MSG_ROW) { columns(l, b, cols, ev[EV_A]) }
   if (k == MSG_FIELDS) { fields(l, b, ev) }
+  if (k == MSG_COPY_IN || k == MSG_COPY_OUT) {     // the format, the columns
+    dec(l, ev[EV_A])
+    l.push(58u8)
+    dec(l, ev[EV_B])
+  }
+  if (k == MSG_COPY_DATA) { value(l, b.sub(ev[EV_AT], ev[EV_LEN])) }
   if (k == MSG_COMPLETE) { l.append(b.sub(ev[EV_AT], ev[EV_A])) }
   if (k == MSG_ERROR || k == MSG_NOTICE) { l.append(b.sub(ev[EV_A], ev[EV_B])) }
   if (k == MSG_ERROR && ev[EV_C] == 1u64) { l.append(b",fatal") }
@@ -1026,6 +1032,185 @@ partial fun trigger(
     b"E1!(34000,E0) E(57P01,fatal)")
 }
 
+// Announces and sends a COPY, `end` (the end of the one before, or nothing) in front of it, and
+// reads its answer into l. The number of its request.
+partial fun beginCopy(
+  net: &mut Net,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  end: &Bytes,
+  sql: &Bytes,
+  l: &mut Buf<U8>,
+  base: U64,
+  tmp: &mut Bytes
+): U64 {
+  val nof: Array<U16, 0> = []
+  val nty: Array<U32, 0> = []
+  var o = [0u8; 512]
+  var p = 0u64
+  for (x in end) {
+    o[p] = x
+    p = p + 1u64
+  }
+  p = pgwire_put_parse(o, p, b"", sql, nty)
+  p = pgwire_put_bind(o, p, b"", b"", nof, b"", 0u64, nof)
+  p = pgwire_put_execute(o, p, b"", 0u64)
+  p = pgwire_put_flush(o, p)
+  if (p >= PGWIRE_ERR) { l.append(b"not written"); return 0u64 }
+  val r = pgwire_track_copy(st, q, o, 0u64, p)
+  if (r >= PGWIRE_ERR || !sendAll(net, c.c, o.sub(0u64, p))) { l.append(b"not sent"); return 0u64 }
+  drain(net, c, st, q, l, if (base == 0u64) { r - 1u64 } else { base }, 0u64, tmp)
+  r
+}
+
+// Sends `d` as one CopyData. No look at pgwire_wait: a caller may be late.
+partial fun give(net: &mut Net, c: &mut Conn, d: &Bytes): Bool {
+  var o = Bytes.zeros(d.len + 5u64)
+  val n = pgwire_put_copy_data(o, 0u64, d)
+  n == o.len && sendAll(net, c.c, o)
+}
+
+// Announces and sends b, and reads the answers into l; base as in drain.
+partial fun then(
+  net: &mut Net,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  b: &Bytes,
+  l: &mut Buf<U8>,
+  base: U64,
+  tmp: &mut Bytes
+) {
+  if (pgwire_track(st, q, b, 0u64, b.len) >= PGWIRE_ERR || !sendAll(net, c.c, b)) {
+    l.append(b" not sent")
+    return
+  }
+  drain(net, c, st, q, l, base, 0u64, tmp)
+}
+
+const CDONE: Bytes = b"c\x00\x00\x00\x04"
+const SYNC: Bytes = b"S\x00\x00\x00\x04"
+const DONE_SYNC: Bytes = b"c\x00\x00\x00\x04S\x00\x00\x00\x04"
+
+partial fun copies(
+  net: &mut Net,
+  port: U64,
+  c: &mut Conn,
+  st: &mut Array<U64, 24>,
+  q: &mut Array<U64, 256>,
+  t: &mut Tally,
+  out: &mut Out,
+  tmp: &mut Bytes
+) {
+  val into = b"COPY cp FROM STDIN"
+  var l = query(net, c, st, q, b"CREATE TABLE cp (x int4 CHECK (x > 0), y text)", tmp)
+  t.same(out, b"a table for COPY", l, b"C1(CREATE TABLE) Z1!(I)")
+  l = Bytes()
+  var r = beginCopy(net, c, st, q, b"", into, l, 0u64, tmp)
+  if (pgwire_wait(st) != WAIT_COPY) { l.append(b" no WAIT_COPY") }
+  if (!give(
+    net,
+    c,
+    b"1\ta\n2"
+  ) || !give(net, c, b"") || !give(net, c, b"\tb\n")) { l.append(b" lost") }
+  then(net, c, st, q, DONE_SYNC, l, r - 1u64, tmp)
+  t.same(out, b"COPY FROM STDIN: rows cut anywhere, an empty message, CopyDone and Sync", l,
+    b"11 21 G1(0:2) C1!(COPY 2) Z2!(I)")
+  l = Bytes()
+  r = beginCopy(net, c, st, q, b"", b"COPY cp TO STDOUT", l, 0u64, tmp)
+  then(net, c, st, q, SYNC, l, r - 1u64, tmp)
+  t.same(out, b"COPY TO STDOUT, the Sync after its last message", l,
+    b"11 21 H1(0:2) d1(3109610a) d1(3209620a) c1 C1!(COPY 2) Z2!(I)")
+  l = Bytes()
+  r = beginCopy(
+    net,
+    c,
+    st,
+    q,
+    b"",
+    b"COPY (SELECT x FROM cp WHERE x = 1) TO STDOUT (FORMAT binary)",
+    l,
+    0u64,
+    tmp
+  )
+  then(net, c, st, q, SYNC, l, r - 1u64, tmp)
+  t.same(out, b"in binary: the header with the first row, the end mark alone", l,
+    b"11 21 H1(1:1) d1(5047434f50590aff0d0a00000000000000000000010000000400000001) d1(ffff) c1 C1!(COPY 1) Z2!(I)")
+
+  // failures
+  l = Bytes()
+  r = beginCopy(net, c, st, q, b"", into, l, 0u64, tmp)
+  if (!give(net, c, b"3\tc\n-1\td\n")) { l.append(b" lost") }
+  drain(net, c, st, q, l, r - 1u64, 1u64, tmp)
+  if (pgwire_wait(st) != WAIT_SYNC) { l.append(b" no WAIT_SYNC") }
+  if (!give(net, c, b"4\te\n")) { l.append(b" lost") }
+  then(net, c, st, q, SYNC, l, r - 1u64, tmp)
+  t.same(out, b"a refused row, late data, one Sync", l, b"11 21 G1(0:2) E1!(23514,E2) Z2!(I)")
+  l = Bytes()
+  r = beginCopy(net, c, st, q, b"", into, l, 0u64, tmp)
+  if (!give(net, c, b"x\td\n")) { l.append(b" lost") }
+  then(net, c, st, q, DONE_SYNC, l, r - 1u64, tmp)
+  t.same(out, b"CopyDone and Sync sent before the error was seen", l,
+    b"11 21 G1(0:2) E1!(22P02,E2) Z2!(I)")
+  l = Bytes()
+  r = beginCopy(net, c, st, q, b"", into, l, 0u64, tmp)
+  if (!give(net, c, b"5\tf\n")) { l.append(b" lost") }
+  then(net, c, st, q, b"f\x00\x00\x00\x07no\x00S\x00\x00\x00\x04", l, r - 1u64, tmp)
+  t.same(out, b"CopyFail", l, b"11 21 G1(0:2) E1!(57014,E2) Z2!(I)")
+  l = Bytes()
+  r = beginCopy(net, c, st, q, b"", b"COPY nowhere FROM STDIN", l, 0u64, tmp)
+  then(net, c, st, q, SYNC, l, r - 1u64, tmp)
+  t.same(out, b"a table that is not there: the Execute says so, not the Parse", l,
+    b"11 21 E1!(42P01,E2) Z2!(I)")
+
+  // two COPYs in one transaction, the end of the first and the second in one buffer; and of a file
+  l = Bytes()
+  r = beginCopy(net, c, st, q, b"", into, l, 0u64, tmp)
+  if (!give(net, c, b"6\tg\n")) { l.append(b" lost") }
+  val r2 = beginCopy(net, c, st, q, CDONE, into, l, r - 1u64, tmp)
+  if (r2 != r + 1u64 || !give(net, c, b"7\th\n")) { l.append(b" lost") }
+  then(net, c, st, q, DONE_SYNC, l, r - 1u64, tmp)
+  t.same(out, b"the next COPY behind the CopyDone of the first", l,
+    b"11 21 G1(0:2) C1!(COPY 1) 12 22 G2(0:2) C2!(COPY 1) Z3!(I)")
+  l = Bytes()
+  r = beginCopy(net, c, st, q, b"", b"COPY cp TO PROGRAM 'cat > /dev/null'", l, 0u64, tmp)
+  then(net, c, st, q, SYNC, l, r - 1u64, tmp)
+  t.same(out, b"a COPY that streams nothing to us", l, b"11 21 C1!(COPY 4) Z2!(I)")
+  l = query(net, c, st, q, b"SELECT string_agg(y, '' ORDER BY x) FROM cp", tmp)
+  t.same(out, b"what was kept", l, b"T1(string_agg:25:0) D1(abgh) C1(SELECT 1) Z1!(I)")
+
+  // the greatest CopyFail, and one a byte longer
+  var o = Bytes.zeros(11000u64)
+  var x = Bytes.zeros(9995u64)
+  x.fill(97u8)
+  val n = pgwire_put_copy_fail(o, 0u64, x)
+  val m = pgwire_put_sync(o, n)
+  l = Bytes()
+  r = beginCopy(net, c, st, q, b"", into, l, 0u64, tmp)
+  then(net, c, st, q, o.sub(0u64, m), l, r - 1u64, tmp)
+  t.same(out, b"a CopyFail with a length field of 10000", l, b"11 21 G1(0:2) E1!(57014,E2) Z2!(I)")
+  var sa = [0u64; 24]
+  var qa = [0u64; 256]
+  var k = Key(0u64, Bytes())
+  var d = open(net, sa, qa, port, b"postgres", b"postgres", ACCEPT_NONE, false, l, k, tmp)
+  l = Bytes()
+  r = beginCopy(net, d, sa, qa, b"", into, l, 0u64, tmp)
+  o[3] = 0x27u8
+  o[4] = 0x11u8                                    // 10001
+  if (sendAll(net, d.c, o.sub(0u64, 10002u64))) { drain(net, d, sa, qa, l, r - 1u64, 9u64, tmp) }
+  net.close(d.c)
+  t.same(out, b"one of 10001 ends the session: an error, then a fatal one", l,
+    b"11 21 G1(0:2) E1!(08006,E2) E(08P01,fatal) error 33")
+
+  // announced by pgwire_track
+  l = Bytes()
+  d = open(net, sa, qa, port, b"postgres", b"postgres", ACCEPT_NONE, false, l, k, tmp)
+  l = query(net, d, sa, qa, b"COPY cp TO STDOUT", tmp)
+  net.close(d.c)
+  t.same(out, b"a COPY nobody asked for ends the connection", l, b" error 19")
+}
+
 partial fun main(io: Io): U8 {
   val (out, err, inp, fs, clock, rng, net, args) = io
   val port = num(args.bytes(0u64))
@@ -1049,6 +1234,7 @@ partial fun main(io: Io): U8 {
   logins(net, port, t, out, tmp)
   limits(net, port, t, out, tmp)
   trigger(net, port, c, st, q, t, out, tmp)
+  copies(net, port, c, st, q, t, out, tmp)
   ends(net, clock, port, c, st, q, k, t, out, tmp)
   out.println("${t.pass} passed, ${t.fail} failed")
   if (t.fail > 0u64) { 1u8 } else { 0u8 }

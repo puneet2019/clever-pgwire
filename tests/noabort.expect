@@ -2,6 +2,7 @@ noabort pgwire_init: noabort: proven
 noabort pgwire_next: noabort: proven
 noabort pgwire_rows: noabort: proven
 noabort pgwire_track: noabort: proven
+noabort pgwire_track_copy: noabort: proven
 noabort pgwire_pending: noabort: proven
 noabort pgwire_queued: noabort: proven
 noabort pgwire_wait: noabort: proven
@@ -34,6 +35,10 @@ noabort pgwire_put_close: noabort: proven
 noabort pgwire_put_execute: noabort: proven
 noabort pgwire_put_sync: noabort: proven
 noabort pgwire_put_flush: noabort: proven
+noabort pgwire_put_copy_data: noabort: proven
+noabort pgwire_put_copy_head: noabort: proven
+noabort pgwire_put_copy_done: noabort: proven
+noabort pgwire_put_copy_fail: noabort: proven
 noabort pgwire_put_terminate: noabort: proven
 noabort pgwire_param_null: noabort: proven
 noabort pgwire_param_int2: noabort: proven

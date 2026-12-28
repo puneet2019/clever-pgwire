@@ -6,12 +6,12 @@ CleverLang 0.4.3 or later (0 C implementation files, 0 `unsafe` in `src/`).
 You own the socket and every buffer. The engine reads the server's messages where they lie in
 your receive buffer and gives offsets and lengths, copies nothing, and says which of your
 requests each reply answers, with any number of requests in flight. A message that is too long,
-breaks its format or answers nothing you asked is an error that ends the connection. The 45
+breaks its format or answers nothing you asked is an error that ends the connection. The 50
 exports are `@noabort(strict)`: no input makes them trap. The C and Wasm in `dist/` are generated
 from `src/`.
 
 It holds what a query needs: the start, authentication messages, simple and extended queries,
-pipelines, the common binary values. It has no COPY, no TLS, no password hashing (clever-sasl
+pipelines, COPY, the common binary values. It has no TLS, no password hashing (clever-sasl
 does SCRAM) and no socket.
 
 Version 0.1.0 is new code. Its tests and proofs are described below; nobody outside the project has
@@ -146,6 +146,22 @@ for (r in 0u64 until (if (n > 0u64) { ev[EV_B] } else { 0u64 })) {
 - **Know when to wait.** `pgwire_wait` tells "a reply will come" from "nothing will come until you
   send a Sync" (a request failed and none is on its way) and from "send a Flush or a Sync".
   `pgwire_pending` counts the requests still owed a reply.
+- **COPY.** Announce its Execute and a Flush, and no Sync, by `pgwire_track_copy`; read the answer.
+  - `MSG_COPY_IN`: send your data with `pgwire_put_copy_data`, without announcing it, and look for
+    an error now and then. Then announce and send `pgwire_put_copy_done` and a Sync together. To
+    give up, `pgwire_put_copy_fail` instead.
+  - A CopyData that has begun is sent to its end before anything else, also when an error has come
+    meanwhile and a Sync is due: the server would read the Sync as data and never answer. With
+    `pgwire_put_copy_head` that is up to you, since the data is yours to send.
+  - An error at the commit, and a FATAL there, carry the number of the request with the Sync. They
+    decide about the COPY all the same.
+  - `MSG_COPY_OUT`: `MSG_COPY_DATA` follow; send the Sync.
+  - `MSG_COMPLETE` at once: a COPY of a file on the server.
+  - Announce only a COPY so. Another statement that answers with rows ends the connection
+    (`E_UNEXPECTED`).
+  - The rows are kept when the ReadyForQuery of that Sync is there, not before. As long as something
+    else would break the COPY, `pgwire_track` refuses it with `E_STATE`, and `pgwire_wait` says when a
+    Sync is due.
 - **An error says what failed**: the message (`ev[EV_STEP]`, `ev[EV_STEP_AT]`) and the first request
   of the group it undoes (`ev[EV_GROUP]`). With `ev[EV_C]` 1 the session is over.
 - **Read while you write.** A server that cannot send stops reading. Do not send a long pipeline
@@ -169,7 +185,7 @@ From C, compile `dist/clever_pgwire.c` as its own translation unit and include
 
 ## Architecture and verified invariants
 
-**51 laws in [src/laws.clvr](src/laws.clvr); 50 proven by Clever's kernel**, 1 tested, and the
+**59 laws in [src/laws.clvr](src/laws.clvr); 58 proven by Clever's kernel**, 1 tested, and the
 contracts of two loops proven where they stand. Every export is proven not to trap, so none reads
 or writes outside your buffers. Three laws are about exports; the others are about the functions
 the exports are made of.
@@ -177,6 +193,7 @@ the exports are made of.
 | Boundary | What is proven |
 |---|---|
 | `pgwire_track` | it repeats the error that ended the connection, and takes no request unless a ReadyForQuery opened the session |
+| COPY | only a request that asked for it takes COPY messages; no CommandComplete fits before the data is ended; the check `pgwire_track` makes first lets nothing but the end of the data through while the server reads, and a Sync whenever one is due |
 | `pgwire_int4` | a value only for 4 bytes inside the buffer |
 | Frames | the size computed for a message is an error, "more", or between 5 and the bytes received |
 | Columns | the span computed for a column lies in what was left of the message |

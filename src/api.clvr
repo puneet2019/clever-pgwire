@@ -62,10 +62,26 @@ export fun pgwire_rows(st: &Array<U64, 24>, q: &Slice<U64>, buf: &Bytes, at: U64
 // reply (only Flush). At most 12 messages with a reply, a Sync or a Query only as the last of
 // them. E_FULL when the queue has no room: do not send them, read replies. The last free word
 // is kept for a request with a Sync, so after a request without one a Sync still fits. E_STATE
-// before the first ReadyForQuery. An error of this call queues nothing and ends nothing.
+// before the first ReadyForQuery, and as long as a COPY stands in the way (pgwire_track_copy). An
+// error of this call queues nothing and ends nothing.
+//
+// When pgwire_wait says WAIT_COPY, and only then, the messages begin with the CopyDone or CopyFail
+// that ends the data. What follows it, a Sync as a rule, is the next request.
 @noabort(strict)
 export fun pgwire_track(st: &mut Array<U64, 24>, q: &mut Slice<U64>, out: &Bytes, at: U64,
-  end: U64): U64 = trackRequest(st, q, out, at, end)
+  end: U64): U64 = trackRequest(st, q, out, at, end, false)
+
+// The same for messages whose last two are the Execute of a COPY statement and a Flush (else
+// E_ARG), and no Sync: only a request announced so may get COPY messages. The events tell what it
+// is. MSG_COPY_IN: the server reads; send CopyData, which is not announced, then announce the end
+// by pgwire_track. MSG_COPY_OUT: MSG_COPY_DATA follow, then MSG_COPY_DONE. MSG_COMPLETE at once: a
+// COPY of a file on the server. Until one of them or an error is there, every pgwire_track is
+// E_STATE, and so is, while the server reads, all but the end: the server ends the session at any
+// other message, and answers no Sync. The data is kept when the Sync after CopyDone is answered:
+// that is the caller's to wait for.
+@noabort(strict)
+export fun pgwire_track_copy(st: &mut Array<U64, 24>, q: &mut Slice<U64>, out: &Bytes, at: U64,
+  end: U64): U64 = trackRequest(st, q, out, at, end, true)
 
 // The requests that are still owed a reply. One leaves when an event says EV_DONE 1 for it, or,
 // skipped, when the Sync that ends the skipping has its first reply.
@@ -82,13 +98,16 @@ export fun pgwire_queued(st: &Array<U64, 24>): U64 = st[ST_TAIL] -% st[ST_HEAD]
 // WAIT_FLUSH: neither Sync, Query nor Flush was announced after the oldest message without its
 // reply, and the server may keep that reply until one is sent. WAIT_NOTHING: no reply is owed, or the connection has
 // ended. Before the first ReadyForQuery: WAIT_REPLY, but an Authentication request wants an
-// answer first. Notices and the like may come at any time and do not count.
+// answer first. Notices and the like may come at any time and do not count. WAIT_COPY: the server
+// reads COPY data: send it, or its end; an error can come all the same, so look for one.
 @noabort(strict)
 export fun pgwire_wait(st: &Array<U64, 24>): U64 =
   if (st[ST_MAGIC] != ST_MAGIC_V || st[ST_ERR] != 0u64) {
     WAIT_NOTHING
   } else if (st[ST_PHASE] != PH_READY) {
     WAIT_REPLY
+  } else if (st[ST_READS] == 1u64) {
+    WAIT_COPY
   } else {
     waitOf(
       st[ST_HEAD],
@@ -280,6 +299,27 @@ export fun pgwire_put_sync(out: &mut Bytes, at: U64): U64 = writeBare(out, at, 8
 
 @noabort(strict)
 export fun pgwire_put_flush(out: &mut Bytes, at: U64): U64 = writeBare(out, at, 72u64)
+
+// CopyData: `piece` as one message. Rows need not begin or end with a message. It is not announced;
+// send it only while pgwire_wait says WAIT_COPY.
+@noabort(strict)
+export fun pgwire_put_copy_data(out: &mut Bytes, at: U64, piece: &Bytes): U64 =
+  writeCopyData(out, at, piece)
+
+// The head of a CopyData whose `len` bytes of data the caller writes behind it, or sends from
+// where they are.
+@noabort(strict)
+export fun pgwire_put_copy_head(out: &mut Bytes, at: U64, len: U64): U64 =
+  writeCopyHead(out, at, len)
+
+// CopyDone: all the data was sent.
+@noabort(strict)
+export fun pgwire_put_copy_done(out: &mut Bytes, at: U64): U64 = writeBare(out, at, 99u64)
+
+// CopyFail: the COPY is given up; the server answers with an error that has `reason` in it.
+@noabort(strict)
+export fun pgwire_put_copy_fail(out: &mut Bytes, at: U64, reason: &Bytes): U64 =
+  writeString(out, at, 102u64, reason, SEND_SHORT)
 
 // Terminate: the last message; close the connection after sending it.
 @noabort(strict)

@@ -46,13 +46,13 @@ make progress returns 0, "give more".
 | `0x..10` | `E_SIZE` | a length field below 4 or over the limit | yes |
 | `0x..11` | `E_MALFORMED` | a body that breaks its message's format | yes |
 | `0x..12` | `E_UNEXPECTED` | a message that fits no request, or not this phase | yes |
-| `0x..13` | `E_UNSUPPORTED` | COPY, a function call, an authentication code not spoken | yes |
+| `0x..13` | `E_UNSUPPORTED` | COPY that `pgwire_track_copy` did not announce, or in the wrong place; a function call, an authentication code not spoken | yes |
 | `0x..14` | `E_REFUSED` | an ErrorResponse to SSLRequest | (close) |
 | `0x..15` | `E_AUTH` | an authentication `pgwire_init` was not told to accept | yes |
 | `0x..18` | `E_NULL` | the column is NULL, or the field is not there | no |
 | `0x..19` | `E_WIDTH` | the value's length is not its type's | no |
 | `0x..1A` | `E_VALUE` | a bool that is neither 0 nor 1 | no |
-| `0x..20` | `E_STATE` | not a state `pgwire_init` made, or no request may be sent yet | no |
+| `0x..20` | `E_STATE` | not a state `pgwire_init` made, or no request may be sent yet, or a COPY stands in the way | no |
 | `0x..21` | `E_ENDED` | the server ended the session; its last message was read before | yes |
 
 An error that ends the connection is kept: every later `pgwire_next` and `pgwire_track` returns
@@ -142,6 +142,9 @@ the table does not give for a kind keeps what it held. Offsets are into `buf`.
 | `MSG_PARAMS` | ParameterDescription | parameters (`pgwire_param_type`) | | |
 | `MSG_ROW` | DataRow | columns; their spans are in `cols` (`pgwire_rows` sets the event otherwise: "Many rows") | | |
 | `MSG_COMPLETE` | CommandComplete | length of the tag at `EV_AT` | | |
+| `MSG_COPY_IN`, `MSG_COPY_OUT` | CopyInResponse, CopyOutResponse | the format of the whole: 0 text, 1 binary | columns | |
+| `MSG_COPY_DATA` | CopyData: the bytes at `EV_AT`, `EV_LEN` | | | |
+| `MSG_COPY_DONE` | CopyDone, the server's | | | |
 | `MSG_PARSED`, `MSG_BOUND`, `MSG_CLOSED`, `MSG_NO_DATA`, `MSG_EMPTY`, `MSG_SUSPENDED` | the ones without a body | | | |
 
 The channel of a NotificationResponse is at `EV_AT` + 4 and ends one byte before `EV_B`. Each
@@ -181,6 +184,7 @@ lowest, and in the top 4 bits how many there were, which gives a message's place
 | Describe (statement) | ParameterDescription, then as a portal |
 | Describe (portal) | RowDescription or NoData |
 | Execute | DataRow*, then CommandComplete, EmptyQueryResponse or PortalSuspended |
+| Execute, announced by `pgwire_track_copy` | one of three: CopyInResponse, and after the caller's CopyDone CommandComplete; CopyOutResponse, CopyData*, CopyDone, CommandComplete; CommandComplete at once |
 | Query | results in turn, then ReadyForQuery; a result is RowDescription, DataRow*, CommandComplete, or without rows only the last, or EmptyQueryResponse |
 | Sync | ReadyForQuery |
 
@@ -211,6 +215,43 @@ server answers nothing until a Sync, and that could not be announced. A queue ca
 for a Sync, but then the newest request has one, and replies are coming: `E_FULL` means "read",
 or, for a request without a Sync, "send one, or read".
 
+**COPY** is a sub-protocol under Execute, and a caller asks for it: only a request announced by
+`pgwire_track_copy` may get COPY messages. To every other one, and to a Query, they are
+`E_UNSUPPORTED` as before, so a caller that knows nothing of COPY never meets them.
+
+While the server reads data it takes only CopyData, CopyDone and CopyFail. It ignores a Sync, whose
+answer a client would then wait for in vain, and at any other message it ends the session. Whether
+a statement reads is known only when its answer is there. So:
+
+| The COPY | `pgwire_wait` | What `pgwire_track` takes |
+|---|---|---|
+| has no answer yet | `WAIT_REPLY` | nothing: `E_STATE` |
+| is answered by CopyInResponse | `WAIT_COPY` | the end of the data, CopyDone or CopyFail, with what follows it in the same buffer, a Sync as a rule |
+| its end is announced | `WAIT_REPLY` when a Sync or Flush is behind it | everything |
+| is answered by CopyOutResponse or CommandComplete | as for any request | everything |
+| failed, or is skipped after an earlier error | `WAIT_SYNC` until a Sync is announced | everything; no end of data |
+
+That gives each COPY exactly one Sync, in each of the three moments an error can come: before the
+answer and while data is sent none is out, and `WAIT_SYNC` asks for it; after the end it is out
+already, and `WAIT_REPLY` says so. An end that was sent before its sender saw the error does no
+harm: the server drops it.
+
+- CopyData is not announced. It has no reply, and a look at each piece would cost time for nothing.
+  So nobody here sees whether one was sent to its end, and the caller has to: after a CopyData that
+  was cut short, the server takes the next bytes, a Sync too, for the rest of the data. This holds
+  after an error as well, when the server only drops what it reads.
+- A statement that is no COPY can be announced as one, for its text is not looked at. When it ends
+  without a row it passes; a DataRow, EmptyQueryResponse or PortalSuspended is `E_UNEXPECTED`.
+- `pgwire_track` looks for an end of data first: bytes that begin with a whole CopyDone or CopyFail
+  are `E_STATE` when the server does not read, whatever follows them (before COPY was spoken here, `E_ARG`).
+- An error at the Sync, and a FATAL behind CommandComplete, have the Sync's request in `EV_REQ`.
+- The Flush behind the Execute is asked for (`E_ARG`), because none can follow.
+- CommandComplete before the end of the data is `E_UNEXPECTED`, in both directions.
+- `MSG_COMPLETE` does not say that the rows are kept: a deferred constraint fails at the Sync, and
+  so does the commit. ReadyForQuery says it.
+- A COPY can only be the last message of its request, and only in the extended protocol. CopyBoth
+  (replication) stays unsupported.
+
 **What is still to come** has three answers.
 
 - `pgwire_pending`: the requests still owed a reply. A request leaves when an event says
@@ -226,6 +267,7 @@ or, for a request without a Sync, "send one, or read".
 | `WAIT_REPLY` | the server will answer | receive |
 | `WAIT_FLUSH` | neither Sync, Query nor Flush was announced after the oldest message without its reply, and the server may keep that reply until one is sent (53.2.3) | send Flush or Sync |
 | `WAIT_SYNC` | a request failed and no Sync was announced after it: the server discards everything else, a Flush and a Query too | send Sync |
+| `WAIT_COPY` | the server reads COPY data | send CopyData, or announce and send the end; look for an error now and then |
 
 A Flush counts where it stands: alone (`pgwire_track` returns 0 for it), or between the messages of
 a request, for those before it. This takes three words of the state, none per request.
@@ -233,8 +275,8 @@ a request, for those before it. This takes three words of the state, none per re
 A reply that fits no step, with an empty queue or in the wrong place, is `E_UNEXPECTED` and ends
 the connection. So does an ErrorResponse that is not fatal while nothing is in flight.
 
-**Room for COPY.** A step has 5 bits and 13 of its 32 values are used. COPY, in and out, under
-Execute and under Query, would need at least four more; they fit without a change to the word.
+A step has 5 bits and 19 of its 32 values are used. COPY took six of them and two words of the
+state: the newest COPY without an answer, and whether the server reads its data.
 
 ### What other clients do
 
@@ -268,14 +310,14 @@ from the sources of PostgreSQL 17 (`libpq/libpq.h`, `libpq/pqcomm.h`, `libpq/aut
 | Message | Greatest length field | In the server | Tested |
 |---|---|---|---|
 | StartupMessage | 10004 | `MAX_STARTUP_PACKET_LENGTH` | live, and one more |
-| Describe, Close, Execute | 10000 | `PQ_SMALL_MESSAGE_LIMIT` | live, and one more |
-| Query, Parse, Bind | 0x3FFFFFFE | `PQ_LARGE_MESSAGE_LIMIT` | the refusal, `tests/limits.c`; not against a server |
+| Describe, Close, Execute, CopyFail | 10000 | `PQ_SMALL_MESSAGE_LIMIT` | live, and one more |
+| Query, Parse, Bind, CopyData | 0x3FFFFFFE | `PQ_LARGE_MESSAGE_LIMIT` | the refusal, `tests/limits.c`; not against a server |
 | PasswordMessage | 65535 | `PG_MAX_AUTH_TOKEN_LENGTH` | live, and one more |
 | GSSResponse | 65535 | `PG_MAX_AUTH_TOKEN_LENGTH` | the refusal; not against a server |
 | SASLInitialResponse, SASLResponse | 1024 | `PG_MAX_SASL_MESSAGE_LENGTH` | the first live, and one more, which is answered with 28P01 |
 
 The server compares the startup message without the length field itself, so its 10000 is 10004
-here. CancelRequest, SSLRequest, Sync, Flush and Terminate have one length.
+here. CancelRequest, SSLRequest, Sync, Flush, CopyDone and Terminate have one length.
 PostgreSQL 18 gives every SASL mechanism a limit of its own.
 
 An option of the startup message may not be named `user` or `database`: the server takes the last
@@ -314,7 +356,7 @@ The `_bits` functions, which are all the C ABI has, keep every bit.
 
 ## What is proven
 
-By Clever's kernel, in `src/laws.clvr` (50 laws, one more tested) and at two loops. Three laws
+By Clever's kernel, in `src/laws.clvr` (58 laws, one more tested) and at two loops. Three laws
 are about exports, that is about the function an export does nothing but call; the two about
 `pgwire_track` are stated for a queue of 2 words:
 
@@ -325,7 +367,7 @@ are about exports, that is about the function an export does nothing but call; t
 - `int4_inside`: `pgwire_int4` gives a value only for a span of 4 bytes inside the buffer
   (`int4_example`: for one such span it does).
 
-Besides, the `@noabort(strict)` obligation of all 45 exports is proven: on any bytes, any state and any
+Besides, the `@noabort(strict)` obligation of all 50 exports is proven: on any bytes, any state and any
 arguments they do not trap, and every loop ends. A read or write outside a buffer would be a trap,
 so there is none.
 
@@ -349,6 +391,12 @@ right"; that the exports put the parts together as this document says is **teste
 - **steps** (`step_*`, `async_no_step`): only a Sync or a Query ends with ReadyForQuery, only an
   Execute or a Query in its rows takes a row and it stays where it is, an error in an
   extended-query step makes the request skip, an asynchronous message moves no step.
+- **COPY** (`copy_*`): only the steps that `pgwire_track_copy` makes take a COPY message; while the
+  server reads, no reply but an error fits, and nothing can be announced but the end of the data;
+  an end is taken only then; nothing goes behind a COPY without an answer, unless the server skips
+  it; and whenever `WAIT_SYNC` asks for a Sync, no COPY stands in its way. These are laws about
+  `copyGate`. That `pgwire_track` asks it, with the right words of the state, is tested, not
+  proven: `simp` does not get through the whole function.
 - **the queue** (`word_*`, `place_inside`, `row_keeps_word`, `slot*`, `room_inside`,
   `sync_has_room`): a reply changes only the lowest step of a request's word and keeps the later
   ones and the number of messages; a message's place is below that number; a slot is inside `q`
@@ -388,6 +436,8 @@ right"; that the exports put the parts together as this document says is **teste
 - `pgwire_track` takes nothing when the queue is full. The prover does not close the goal, though
   the test for room it calls is proven (`room_inside`).
 - an empty queue refuses a reply, so the head never passes the tail (the prover did not finish).
+- `pgwire_track` asks `copyGate` first, and an end of COPY data it takes is taken whole, together
+  with what follows it, or not at all.
 - the accessors other than `pgwire_int4` give no value for a span outside the buffer.
 - the writers: their bytes, their limits, and that nothing is written on an error.
 - `pgwire_rows` gives what a loop on `pgwire_next` gives: the same bytes, the same rows with the
@@ -410,8 +460,10 @@ server.
   error names, and what is pending, queued and awaited around it; the refusals, and that they
   last.
 - `tests/pipeline/`: a model of the server, written from 53.2, answers random requests in both
-  modes with errors at random steps, also at the Sync, asynchronous messages between, and in one
-  round of four the end of the session at a random message. The bytes arrive in random pieces.
+  modes with errors at random steps, also at the Sync, asynchronous messages between, COPY in all
+  its three forms, and in one round of four the end of the session at a random message. While a
+  COPY stands in the way, the next requests and a Flush are offered and must be refused,
+  with nothing changed. The bytes arrive in random pieces.
   Every event must be the one the model says, and before every call `pgwire_pending`,
   `pgwire_queued` and `pgwire_wait` too. Then the same
   streams with bytes changed or cut: no trap, no span outside, no request number that goes back
@@ -420,7 +472,8 @@ server.
   500 rows of five columns (a NULL, an empty text, text, int8) read with `pgwire_rows`,
   Flush, 200 requests in flight in each mode with errors, a deferred constraint at the Sync,
   every binary value both ways, a notice, a notification, also from a login trigger, a cancel, a
-  table with two rules, the limits marked live above, a login with a password in clear, the
+  table with two rules, the limits marked live above, COPY in both directions, in binary and of
+  a file, with every way it can fail and with two in one transaction, a login with a password in clear, the
   refusal of a server that asks for another way, SCRAM's first two messages and a refused proof,
   and a session the server ends, also after a failed request.
 - `tests/rows/`: `pgwire_rows` against a loop on `pgwire_next` (the loop takes a DataRow of the
@@ -507,8 +560,8 @@ and a caller should treat an unknown kind as an error.
 
 ## Limits
 
-COPY and the function call end the connection with `E_UNSUPPORTED`, and so does a request for
-Kerberos V5 (code 2), which no supported server sends. The MD5 answer (`md5` and the hex digits)
+The function call, CopyBoth, and COPY in a Query end the connection with `E_UNSUPPORTED`, and so
+does a request for Kerberos V5 (code 2), which no supported server sends. The MD5 answer (`md5` and the hex digits)
 and a GSS or SSPI token are written, not computed. Protocol 3.2 and its longer cancel keys are
 not requested; a BackendKeyData whose key is not 4 bytes is refused. A CommandComplete's tag is
 given as text, its row count is not parsed. A request has at most 12 messages with a reply and a

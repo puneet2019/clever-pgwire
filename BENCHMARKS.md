@@ -51,6 +51,19 @@ binary, not a cost of the new function; but the 9% of the 15-byte rows with `pgw
 largest figure. (`bench/rows` is built against the library in the
 directory above it: `cd bench/rows && clever build --release --no-lock -o /tmp/r && /tmp/r/rowsbench`.)
 
+### Does COPY change it?
+
+Both programs built against the sources before and after COPY, alternating, nine processes each, on another
+machine (a container on an Apple silicon Mac, CleverLang 0.4.3, 29 December; compare only within this table).
+Median, and the range:
+
+| Row, read with `pgwire_next` (`bench/rows`) | Before | After |
+|---|---:|---:|
+| 15 bytes, 1 column | 6.83 ns (6.74 to 7.08) | 6.84 ns (6.73 to 7.10) |
+| 63 bytes, 5 columns | 12.63 ns (12.59 to 12.78) | 12.66 ns (12.48 to 12.79) |
+
+The medians of `bench/many` for rows moved by -2.6 to +1.0%, inside their ranges.
+
 ## pgwire_rows, many rows a call
 
 `bench/many/`: the same rows, read with `pgwire_next` (one call a row) and with `pgwire_rows` taking 16, 64 or

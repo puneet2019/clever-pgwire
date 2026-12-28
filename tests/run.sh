@@ -17,7 +17,7 @@
 #  3. tests/live/ against the PostgreSQL 17 server tests/live.sh starts on the loopback
 #     interface (initdb and postgres on PATH)
 #  4. dist/ regenerates byte for byte, a C program compiles with it and sees the greatest
-#     Query, Parse and Bind taken and one byte more refused, and pgwire_rows stop where a U32
+#     Query, Parse, Bind and CopyData taken and one byte more refused, and pgwire_rows stop where a U32
 #     offset ends (tests/limits.c), and
 #     tests/unit/clever.lock (the trust surface of the pgwire package) is current
 #

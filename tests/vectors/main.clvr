@@ -260,7 +260,7 @@ fun writers(t: &mut Tally, out: &mut Out) {
   spaces(t, out)
 }
 
-const WRITERS: U64 = 24u64
+const WRITERS: U64 = 28u64
 
 // Writer k at `at` in o, with 0 <= k < WRITERS: every put and param export.
 fun writer(o: &mut Bytes, at: U64, k: U64): U64 {
@@ -289,6 +289,10 @@ fun writer(o: &mut Bytes, at: U64, k: U64): U64 {
   if (k == 20u64) { return pgwire_param_bool(o, at, 1u64) }
   if (k == 21u64) { return pgwire_param_float4_bits(o, at, 1u32) }
   if (k == 22u64) { return pgwire_param_float8_bits(o, at, 1u64) }
+  if (k == 23u64) { return pgwire_put_copy_data(o, at, b"x") }
+  if (k == 24u64) { return pgwire_put_copy_head(o, at, 7u64) }
+  if (k == 25u64) { return pgwire_put_copy_done(o, at) }
+  if (k == 26u64) { return pgwire_put_copy_fail(o, at, b"x") }
   pgwire_param_bytes(o, at, b"xy")
 }
 
@@ -314,7 +318,7 @@ fun spaces(t: &mut Tally, out: &mut Out) {
       }
     }
   }
-  t.check(out, "24 writers at 4 offsets: E_SPACE and nothing written in every smaller buffer",
+  t.check(out, "28 writers at 4 offsets: E_SPACE and nothing written in every smaller buffer",
     bad == 0u64, bad)
   bad = 0u64
   val errors: Array<U64, 3> = [E_NUL, E_ARG, E_LONG]
@@ -326,7 +330,7 @@ fun spaces(t: &mut Tally, out: &mut Out) {
       k
     ) != errors[i] || !untouched(o)) { bad = bad + 1u64 } }
   }
-  t.check(out, "24 writers pass an earlier error on as it is", bad == 0u64, bad)
+  t.check(out, "28 writers pass an earlier error on as it is", bad == 0u64, bad)
 }
 
 // ---- the longest messages -------------------------------------------------------------------
@@ -350,6 +354,18 @@ fun limits(t: &mut Tally, out: &mut Out) {
   t.check(out, "Execute: the same",
     says(pgwire_put_execute(o, 0u64, x.sub(0u64, 9991u64), 0u64), 10000u64, o)
       && pgwire_put_execute(o, 0u64, x.sub(0u64, 9992u64), 0u64) == E_LONG, 0u64)
+  t.check(out, "CopyFail: the same",
+    says(pgwire_put_copy_fail(o, 0u64, x.sub(0u64, 9995u64)), 10000u64, o)
+      && pgwire_put_copy_fail(o, 0u64, x.sub(0u64, 9996u64)) == E_LONG, 0u64)
+  t.check(
+    out,
+    "a CopyData's head: a length field of 0x3FFFFFFE, not of one more",
+    pgwire_put_copy_head(o, 0u64, 0x3FFF_FFFAu64) == 5u64
+      && spanIs(o, 0u64, 5u64, b"d\x3F\xFF\xFF\xFE")
+      && pgwire_put_copy_head(o, 0u64, 0x3FFF_FFFBu64) == E_LONG
+      && pgwire_put_copy_head(o, 0u64, 0xFFFF_FFFF_FFFF_FFFFu64) == E_LONG,
+    0u64
+  )
   t.check(out, "StartupMessage: 10004, not 10005, with a database or without",
     pgwire_put_startup(o, 0u64, x.sub(0u64, 9989u64), b"", b"") == 10004u64
       && o[2] == 0x27u8 && o[3] == 0x14u8
@@ -884,6 +900,284 @@ fun flushes(t: &mut Tally, out: &mut Out) {
     pgwire_wait(st))
 }
 
+// ---- COPY -----------------------------------------------------------------------------------
+
+const COPY: Bytes = b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00H\x00\x00\x00\x04"  // Execute, Flush
+const CDONE: Bytes = b"c\x00\x00\x00\x04"
+const READS: Bytes = b"G\x00\x00\x00\x0B\x01\x00\x02\x00\x01\x00\x01"
+
+// The result of `msg` after `before` (empty: at once) on a connection where a COPY was announced.
+fun copied(before: &Bytes, msg: &Bytes): U64 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  if (!ready(st, q, ev, cols) || pgwire_track_copy(
+    st,
+    q,
+    COPY,
+    0u64,
+    15u64
+  ) != 1u64) { return 1u64 }
+  if (before.len > 0u64 && feed(st, q, ev, cols, before) != before.len) { return 2u64 }
+  feed(st, q, ev, cols, msg)
+}
+
+fun copying(t: &mut Tally, out: &mut Out) {
+  var o = [0xA5u8; 64]
+  var n = pgwire_put_copy_data(o, 0u64, b"a\x00b")
+  t.check(out, "CopyData", wrote(o, n, b"d\x00\x00\x00\x07a\x00b"), n)
+  o.fill(0xA5u8)
+  n = pgwire_put_copy_head(o, 0u64, 3u64)
+  t.check(out, "a CopyData's head", wrote(o, n, b"d\x00\x00\x00\x07"), n)
+  o.fill(0xA5u8)
+  n = pgwire_put_copy_done(o, 0u64)
+  t.check(out, "CopyDone", wrote(o, n, CDONE), n)
+  o.fill(0xA5u8)
+  n = pgwire_put_copy_fail(o, 0u64, b"no")
+  t.check(out, "CopyFail", wrote(o, n, b"f\x00\x00\x00\x07no\x00"), n)
+  t.check(out, "a CopyFail's reason with a zero byte",
+    pgwire_put_copy_fail(o, 0u64, b"n\x00o") == E_NUL, 0u64)
+
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 4> = [0; 4]
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  t.check(out, "a connection for COPY", ready(st, q, ev, cols), 0u64)
+  t.check(
+    out,
+    "a COPY needs its Execute last and a Flush behind it",
+    pgwire_track_copy(st, q, EX, 0u64, EX.len) == E_ARG
+      && pgwire_track_copy(st, q, FLUSH, 0u64, 5u64) == E_ARG
+      && pgwire_track_copy(st, q, b"", 0u64, 0u64) == E_ARG
+      && pgwire_track_copy(
+        st,
+        q,
+        b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00S\x00\x00\x00\x04",
+        0u64,
+        15u64
+      ) == E_ARG
+      && pgwire_track_copy(st, q, b"Q\x00\x00\x00\x05\x00H\x00\x00\x00\x04", 0u64, 11u64) == E_ARG
+      && pgwire_track_copy(
+        st,
+        q,
+        b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00D\x00\x00\x00\x06P\x00H\x00\x00\x00\x04",
+        0u64,
+        22u64
+      ) == E_ARG && stands(st, 0u64, 0u64, WAIT_NOTHING),
+    0u64
+  )
+  t.check(
+    out,
+    "no end of data without a COPY",
+    pgwire_track(st, q, CDONE, 0u64, 5u64) == E_STATE
+      && pgwire_track(st, q, b"f\x00\x00\x00\x05\x00", 0u64, 6u64) == E_STATE,
+    0u64
+  )
+
+  // into the server
+  var r = pgwire_track_copy(st, q, COPY, 0u64, 15u64)
+  t.check(out, "a COPY is announced", r == 1u64 && stands(st, 1u64, 1u64, WAIT_REPLY), r)
+  t.check(
+    out,
+    "nothing goes behind it",
+    pgwire_track(st, q, SYNC, 0u64, 5u64) == E_STATE
+      && pgwire_track(st, q, EX, 0u64, EX.len) == E_STATE
+      && pgwire_track(st, q, FLUSH, 0u64, 5u64) == E_STATE
+      && pgwire_track(st, q, CDONE, 0u64, 5u64) == E_STATE
+      && pgwire_track_copy(st, q, COPY, 0u64, 15u64) == E_STATE,
+    0u64
+  )
+  r = feed(st, q, ev, cols, READS)
+  t.check(
+    out,
+    "CopyInResponse",
+    r == 12u64 && ev[EV_KIND] == MSG_COPY_IN && ev[EV_REQ] == 1u64 && ev[EV_DONE] == 0u64
+      && ev[EV_A] == 1u64 && ev[EV_B] == 2u64 && ev[EV_LEN] == 7u64
+      && stands(st, 1u64, 1u64, WAIT_COPY),
+    r
+  )
+  t.check(
+    out,
+    "while the server reads: no Sync, no Flush, no request, no CopyData announced",
+    pgwire_track(st, q, SYNC, 0u64, 5u64) == E_STATE
+      && pgwire_track(st, q, FLUSH, 0u64, 5u64) == E_STATE
+      && pgwire_track(st, q, EX, 0u64, EX.len) == E_STATE
+      && pgwire_track(st, q, b"d\x00\x00\x00\x04", 0u64, 5u64) == E_STATE
+      && stands(st, 1u64, 1u64, WAIT_COPY),
+    0u64
+  )
+  t.check(
+    out,
+    "an end that is not whole, or is followed by something else, changes nothing",
+    pgwire_track(st, q, CDONE, 0u64, 4u64) == E_ARG
+      && pgwire_track(st, q, b"c\x00\x00\x00\x05x", 0u64, 6u64) == E_ARG
+      && pgwire_track(st, q, b"f\x00\x00\x00\x04", 0u64, 5u64) == E_ARG
+      && pgwire_track(st, q, b"f\x00\x00\x00\x03", 0u64, 4u64) == E_ARG
+      && pgwire_track(st, q, b"f\x00\x00\x00\x08a\x00", 0u64, 7u64) == E_ARG
+      && pgwire_track(st, q, b"c\x00\x00\x00\x04c\x00\x00\x00\x04", 0u64, 10u64) == E_ARG
+      && pgwire_track(st, q, b"c\x00\x00\x00\x04X\x00\x00\x00\x04", 0u64, 10u64) == E_ARG
+      && stands(st, 1u64, 1u64, WAIT_COPY),
+    0u64
+  )
+  r = pgwire_track(st, q, CDONE, 0u64, 5u64)
+  t.check(out, "a CopyDone alone: the server may hold the answer",
+    r == 0u64 && stands(st, 1u64, 1u64, WAIT_FLUSH), r)
+  r = pgwire_track(st, q, SYNC, 0u64, 5u64)
+  t.check(out, "the Sync behind it", r == 2u64 && stands(st, 2u64, 2u64, WAIT_REPLY), r)
+  t.check(out, "a second end is refused", pgwire_track(st, q, CDONE, 0u64, 5u64) == E_STATE, 0u64)
+  r = feed(st, q, ev, cols, DONE)
+  t.check(out, "CommandComplete ends the COPY", ev[EV_REQ] == 1u64 && ev[EV_DONE] == 1u64, r)
+  r = feed(st, q, ev, cols, IDLE)
+  t.check(out, "ReadyForQuery ends the Sync", ev[EV_REQ] == 2u64 && ev[EV_DONE] == 1u64
+      && stands(st, 0u64, 0u64, WAIT_NOTHING), r)
+
+  // an error while the server reads: one Sync, and no end
+  r = pgwire_track_copy(st, q, COPY, 0u64, 15u64)
+  r = feed(st, q, ev, cols, READS)
+  r = feed(st, q, ev, cols, BAD)
+  t.check(out, "an error while it reads is the Execute's, and asks for a Sync",
+    failedAs(ev, 3u64, 1u64, 69u64, 0u64, 3u64) && stands(st, 0u64, 1u64, WAIT_SYNC), r)
+  t.check(out, "no end of data after it", pgwire_track(st, q, CDONE, 0u64, 5u64) == E_STATE, 0u64)
+  r = pgwire_track(st, q, SYNC, 0u64, 5u64)
+  t.check(out, "but the Sync", r == 4u64 && pgwire_wait(st) == WAIT_REPLY, r)
+  r = feed(st, q, ev, cols, IDLE)
+
+  // CopyFail and Sync together
+  r = pgwire_track_copy(st, q, COPY, 0u64, 15u64)
+  r = feed(st, q, ev, cols, READS)
+  r = pgwire_track(st, q, b"f\x00\x00\x00\x05\x00S\x00\x00\x00\x04", 0u64, 11u64)
+  t.check(out, "CopyFail and Sync", r == 6u64 && stands(st, 2u64, 2u64, WAIT_REPLY), r)
+  r = feed(st, q, ev, cols, BAD)
+  t.check(out, "its answer is an error, and the Sync is out already",
+    failedAs(ev, 5u64, 1u64, 69u64, 0u64, 5u64) && pgwire_wait(st) == WAIT_REPLY, r)
+  r = feed(st, q, ev, cols, IDLE)
+
+  // a CopyFail can only be answered by an error: a CommandComplete would say that rows are kept
+  var s3: Array<U64, 24> = [0; 24]
+  var q3: Array<U64, 4> = [0; 4]
+  t.check(out, "a connection for a CopyFail", ready(s3, q3, ev, cols), 0u64)
+  r = pgwire_track_copy(s3, q3, COPY, 0u64, 15u64)
+  r = feed(s3, q3, ev, cols, READS)
+  r = pgwire_track(s3, q3, b"f\x00\x00\x00\x05\x00S\x00\x00\x00\x04", 0u64, 11u64)
+  r = feed(s3, q3, ev, cols, DONE)
+  t.check(out, "no CommandComplete after a CopyFail", r == E_UNEXPECTED, r)
+
+  // out of the server, a request behind it, and the end of one COPY with the next in one buffer
+  r = pgwire_track_copy(st, q, COPY, 0u64, 15u64)
+  r = feed(st, q, ev, cols, b"H\x00\x00\x00\x07\x00\x00\x00")
+  t.check(out, "CopyOutResponse", r == 8u64 && ev[EV_KIND] == MSG_COPY_OUT && ev[EV_A] == 0u64
+      && ev[EV_B] == 0u64 && pgwire_wait(st) == WAIT_REPLY, r)
+  r = pgwire_track(st, q, SYNC, 0u64, 5u64)
+  t.check(out, "a Sync may follow it", r == 8u64, r)
+  r = feed(st, q, ev, cols, b"d\x00\x00\x00\x06ab")
+  t.check(out, "CopyData", r == 7u64 && ev[EV_KIND] == MSG_COPY_DATA && ev[EV_AT] == 5u64
+      && ev[EV_LEN] == 2u64 && ev[EV_REQ] == 7u64 && ev[EV_DONE] == 0u64, r)
+  r = feed(st, q, ev, cols, b"d\x00\x00\x00\x04")
+  t.check(out, "an empty CopyData", r == 5u64 && ev[EV_LEN] == 0u64, r)
+  r = feed(st, q, ev, cols, CDONE)
+  t.check(out, "CopyDone", r == 5u64 && ev[EV_KIND] == MSG_COPY_DONE && ev[EV_DONE] == 0u64, r)
+  r = feed(st, q, ev, cols, DONE)
+  t.check(out, "and then its CommandComplete", ev[EV_REQ] == 7u64 && ev[EV_DONE] == 1u64, r)
+  r = feed(st, q, ev, cols, IDLE)
+  r = pgwire_track_copy(st, q, COPY, 0u64, 15u64)
+  r = feed(st, q, ev, cols, READS)
+  var two = Bytes()
+  two.append(CDONE)
+  two.append(COPY)
+  r = pgwire_track_copy(st, q, two, 0u64, two.len)
+  t.check(
+    out,
+    "CopyDone and the next COPY in one buffer",
+    r == 10u64 && pgwire_pending(st) == 2u64,
+    r
+  )
+  r = feed(st, q, ev, cols, DONE)
+  t.check(out, "the first one's CommandComplete does not open the way behind the second",
+    ev[EV_REQ] == 9u64 && pgwire_track(st, q, SYNC, 0u64, 5u64) == E_STATE, r)
+  r = feed(st, q, ev, cols, DONE)
+  t.check(out, "a COPY of a file: CommandComplete at once", ev[EV_REQ] == 10u64
+      && ev[EV_DONE] == 1u64 && pgwire_track(st, q, SYNC, 0u64, 5u64) == 11u64, r)
+
+  // an end that finds no room for what follows it is not taken either
+  var s2: Array<U64, 24> = [0; 24]
+  var q2: Array<U64, 2> = [0; 2]
+  r = pgwire_init(s2, q2, ACCEPT_NONE, 0u64, 0u64)
+  r = pgwire_next(s2, q2, b"R\x00\x00\x00\x08\x00\x00\x00\x00", 0u64, 9u64, ev, cols)
+  r = pgwire_next(s2, q2, IDLE, 0u64, 6u64, ev, cols)
+  r = pgwire_track_copy(s2, q2, COPY, 0u64, 15u64)
+  r = pgwire_next(s2, q2, READS, 0u64, 12u64, ev, cols)
+  t.check(
+    out,
+    "a full queue: the end of the data is not taken without what follows, and a Sync has room",
+    pgwire_track_copy(s2, q2, two, 0u64, two.len) == E_FULL && stands(s2, 1u64, 1u64, WAIT_COPY)
+      && pgwire_track(s2, q2, b"c\x00\x00\x00\x04S\x00\x00\x00\x04", 0u64, 10u64) == 2u64
+      && stands(s2, 2u64, 2u64, WAIT_REPLY),
+    r
+  )
+
+  // a COPY that finds no room leaves no trace: every word of the state and of the queue is as before
+  var sf: Array<U64, 24> = [0; 24]
+  var qf: Array<U64, 2> = [0; 2]
+  r = pgwire_init(sf, qf, ACCEPT_NONE, 0u64, 0u64)
+  r = pgwire_next(sf, qf, b"R\x00\x00\x00\x08\x00\x00\x00\x00", 0u64, 9u64, ev, cols)
+  r = pgwire_next(sf, qf, IDLE, 0u64, 6u64, ev, cols)
+  r = pgwire_track(sf, qf, EX, 0u64, EX.len)
+  var was: Array<U64, 26> = [0; 26]
+  for (i in 0u64 until 24u64) { was[i] = sf[i] }
+  for (i in 0u64 until 2u64) { was[24u64 + i] = qf[i] }
+  val none = pgwire_track_copy(sf, qf, COPY, 0u64, 15u64)
+  var same = true
+  for (i in 0u64 until 24u64) { same = same && was[i] == sf[i] }
+  for (i in 0u64 until 2u64) { same = same && was[24u64 + i] == qf[i] }
+  t.check(out, "a full queue: a COPY is refused and changes no word", none == E_FULL && same, none)
+  t.check(out, "and a Sync still goes behind what is there",
+    pgwire_track(sf, qf, SYNC, 0u64, 5u64) == 2u64, 0u64)
+
+  // what does not fit
+  t.check(
+    out,
+    "while the server reads: no CommandComplete, no COPY message, no row",
+    copied(READS, DONE) == E_UNEXPECTED && copied(READS, CDONE) == E_UNSUPPORTED
+      && copied(READS, b"d\x00\x00\x00\x04") == E_UNSUPPORTED &&
+      copied(READS, READS) == E_UNSUPPORTED
+      && copied(READS, IDLE) == E_UNEXPECTED
+      && copied(READS, b"D\x00\x00\x00\x06\x00\x00") == E_UNEXPECTED,
+    0u64
+  )
+  t.check(
+    out,
+    "a COPY out ends by its CopyDone, not before",
+    copied(b"H\x00\x00\x00\x07\x00\x00\x00", DONE) == E_UNEXPECTED
+      && copied(b"H\x00\x00\x00\x07\x00\x00\x00", READS) == E_UNSUPPORTED,
+    0u64
+  )
+  t.check(
+    out,
+    "a COPY gets no rows, no EmptyQueryResponse, no PortalSuspended, no data before its answer",
+    copied(b"", b"D\x00\x00\x00\x06\x00\x00") == E_UNEXPECTED
+      && copied(b"", b"I\x00\x00\x00\x04") == E_UNEXPECTED
+      && copied(b"", b"s\x00\x00\x00\x04") == E_UNEXPECTED
+      && copied(b"", b"d\x00\x00\x00\x04") == E_UNSUPPORTED
+      && copied(b"", b"W\x00\x00\x00\x07\x00\x00\x00") == E_UNSUPPORTED,
+    0u64
+  )
+  t.check(
+    out,
+    "a CopyInResponse that breaks its format",
+    copied(b"", b"G\x00\x00\x00\x06\x00\x00") == E_MALFORMED
+      && copied(b"", b"G\x00\x00\x00\x07\x02\x00\x00") == E_MALFORMED
+      && copied(b"", b"G\x00\x00\x00\x07\x00\x00\x01") == E_MALFORMED
+      && copied(b"", b"G\x00\x00\x00\x09\x00\x00\x00\x00\x00") == E_MALFORMED
+      && copied(b"", b"G\x00\x00\x00\x09\x00\x00\x01\x00\x01") == E_MALFORMED
+      && copied(b"", b"G\x00\x00\x00\x09\x01\x00\x01\x00\x02") == E_MALFORMED
+      && copied(b"", b"G\x00\x00\x00\x09\x01\x00\x01\x00\x00") == 10u64,
+    0u64
+  )
+  t.check(out, "a CopyDone with a body",
+    copied(b"H\x00\x00\x00\x07\x00\x00\x00", b"c\x00\x00\x00\x05x") == E_MALFORMED, 0u64)
+}
+
 // EV_C of an ErrorResponse with severity fields `sv` as the reply to an Execute.
 fun severity(sv: &Bytes): U64 {
   var st: Array<U64, 24> = [0; 24]
@@ -1084,7 +1378,18 @@ fun refusals(t: &mut Tally, out: &mut Out) {
     reply(b"", b"E\x00\x00\x00\x15SERROR\x00C42601\x00M\x00\x00") == E_UNEXPECTED, 0u64)
   t.check(out, "a fatal one with nothing in flight is read",
     reply(b"", b"E\x00\x00\x00\x15SFATAL\x00C57P01\x00M\x00\x00") == 22u64, 0u64)
-  t.check(out, "CopyInResponse", reply(ex, b"G\x00\x00\x00\x07\x00\x00\x00") == E_UNSUPPORTED, 0u64)
+  t.check(
+    out,
+    "every COPY message to an Execute that pgwire_track announced, or a Query",
+    reply(ex, b"G\x00\x00\x00\x07\x00\x00\x00") == E_UNSUPPORTED
+      && reply(ex, b"H\x00\x00\x00\x07\x00\x00\x00") == E_UNSUPPORTED
+      && reply(ex, b"d\x00\x00\x00\x04") == E_UNSUPPORTED
+      && reply(ex, b"c\x00\x00\x00\x04") == E_UNSUPPORTED
+      && reply(ex, b"W\x00\x00\x00\x07\x00\x00\x00") == E_UNSUPPORTED
+      && reply(qy, b"G\x00\x00\x00\x07\x00\x00\x00") == E_UNSUPPORTED
+      && reply(qy, b"H\x00\x00\x00\x07\x00\x00\x00") == E_UNSUPPORTED,
+    0u64
+  )
   t.check(out, "an unknown type", reply(ex, b"!\x00\x00\x00\x04") == E_UNEXPECTED, 0u64)
   t.check(out, "a PortalSuspended", reply(ex, b"s\x00\x00\x00\x04") == 5u64, 0u64)
   t.check(out, "an EmptyQueryResponse", reply(ex, b"I\x00\x00\x00\x04") == 5u64, 0u64)
@@ -1555,6 +1860,7 @@ fun main(io: Io): U8 {
   replies(t, out)
   failures(t, out)
   flushes(t, out)
+  copying(t, out)
   more(t, out)
   refusals(t, out)
   values(t, out)

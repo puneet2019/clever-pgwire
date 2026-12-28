@@ -1,4 +1,4 @@
-/* The greatest Query, Parse, Bind and value, too long for the other tests: a length field of
+/* The greatest Query, Parse, Bind, CopyData and value, too long for the other tests: a length field of
    0x3FFFFFFE is taken and one more is E_LONG (tests/run.sh, against dist/). The sources are
    1 GiB of zero pages that are never written, so this needs address space, not memory: up to
    the limit the refusal is another one, for a zero byte (E_NUL) or for room (E_SPACE).
@@ -77,7 +77,10 @@ int main(void) {
   }
   is("a value", pgwire_param_bytes(out, 64, 0, z, max), CLEVER_PGWIRE_E_SPACE);
   is("a value, one more", pgwire_param_bytes(out, 64, 0, z, max + 1), CLEVER_PGWIRE_E_LONG);
-  if (!bad) puts("Query, Parse, Bind: 0x3FFFFFFE is the greatest length field");
+  /* CopyData: length 4, the data */
+  is("CopyData", pgwire_put_copy_data(out, 64, 0, z, max - 4), CLEVER_PGWIRE_E_SPACE);
+  is("CopyData, one more", pgwire_put_copy_data(out, 64, 0, z, max - 3), CLEVER_PGWIRE_E_LONG);
+  if (!bad) puts("Query, Parse, Bind, CopyData: 0x3FFFFFFE is the greatest length field");
   rows();
   return bad;
 }

@@ -95,8 +95,57 @@ law step_row(step: U64): stepNext(step, MSG_ROW)
 law async_no_step(step: U64, tag: U64): !isAsync(tag) || stepNext(step, tag) == STEP_BAD
   proof by bv
 
-law step_error(step: U64): step < STEP_PARSE || step > STEP_CLOSE
-  || stepNext(step, MSG_ERROR) == STEP_SKIPPING
+law step_error(step: U64): ((step < STEP_PARSE || step > STEP_CLOSE)
+    && (step < STEP_COPY || step > STEP_COPY_SENT)) || stepNext(step, MSG_ERROR) == STEP_SKIPPING
+  proof by bv
+
+// ---- COPY (reply.clvr) ----------------------------------------------------------------------
+
+// Only a step that pgwire_track_copy made takes a COPY message.
+law copy_only_where_asked(step: U64, tag: U64): (tag != MSG_COPY_IN && tag != MSG_COPY_OUT
+    && tag != MSG_COPY_DATA && tag != MSG_COPY_DONE) || stepNext(step, tag) == STEP_BAD
+  || step == STEP_COPY || step == STEP_COPY_OUT
+  proof by bv
+
+// While the server reads, no reply but an error fits: no CommandComplete before our CopyDone,
+// and none after our CopyFail.
+law copy_reads_until_done(step: U64, tag: U64): (step != STEP_COPY_IN && step != STEP_COPY_FAILED)
+  || stepNext(step, tag) == (if (tag == MSG_ERROR) { STEP_SKIPPING } else { STEP_BAD })
+  proof by bv
+
+// While the server reads, nothing can be announced but the end of the data; a Sync neither.
+law copy_takes_its_end(copy: U64, reads: U64, head: U64, tail: U64, over: U64, synced: U64,
+  ends: Bool): reads != 1u64
+  || (copyGate(copy, reads, head, tail, over, synced, ends) == 0u64) == ends
+  proof by bv
+
+// And an end only then: a COPY has one.
+law copy_ends_once(copy: U64, reads: U64, head: U64, tail: U64, over: U64, synced: U64):
+  copyGate(copy, reads, head, tail, over, synced, true) != 0u64 || reads == 1u64
+  proof by bv
+
+// Nothing goes behind a COPY without an answer, unless the server skips it.
+law copy_waits_for_its_answer(copy: U64, reads: U64, head: U64, over: U64, synced: U64, ends: Bool):
+  copy == 0u64 || reads == 1u64 || (over == 1u64 && synced <= head)
+  || copyGate(copy, reads, head, copy +% 1u64, over, synced, ends) == E_STATE
+  proof by bv
+
+// When pgwire_wait asks for a Sync, a COPY does not stand in its way.
+law copy_lets_sync(copy: U64, reads: U64, head: U64, tail: U64, over: U64, place: U64, synced: U64,
+  flushed: U64, fa: U64): reads == 1u64
+  || waitOf(head, tail, over, place, synced, flushed, fa) != WAIT_SYNC
+  || copyGate(copy, reads, head, tail, over, synced, false) == 0u64
+  proof by bv
+
+// copyWord changes the last step to STEP_COPY, and no Sync ends such a request;
+law copy_word_last(w: U64, pushed: U64): isErr(copyWord(w, pushed))
+  || wordLast(copyWord(w, pushed)) == STEP_COPY
+  proof by bv
+
+// it keeps their number and the place of each.
+law copy_word_keeps(w: U64, pushed: U64): isErr(copyWord(w, pushed))
+  || (wordTotal(copyWord(w, pushed)) == wordTotal(w)
+      && wordLeft(copyWord(w, pushed)) == wordLeft(w))
   proof by bv
 
 // ---- the reply queue (reply.clvr) -----------------------------------------------------------
@@ -222,7 +271,7 @@ private fun trackOn(st: &Array<U64, 24>, b: &Bytes, at: U64, end: U64): U64 {
   var s = [0u64; 24]
   s.copyFrom(st)
   var q: Array<U64, 2> = [0; 2]
-  trackRequest(s, q, b, at, end)
+  trackRequest(s, q, b, at, end, false)
 }
 
 law track_keeps_error(st: Array<U64, 24>, b: Bytes, at: U64, end: U64): st[ST_MAGIC] != ST_MAGIC_V
@@ -238,7 +287,7 @@ private fun poisoned(): U64 {
   s[ST_MAGIC] = ST_MAGIC_V
   s[ST_ERR] = E_SIZE
   var q: Array<U64, 2> = [0; 2]
-  trackRequest(s, q, b"", 0u64, 0u64)
+  trackRequest(s, q, b"", 0u64, 0u64, false)
 }
 
 law poison_example(): poisoned() == E_SIZE

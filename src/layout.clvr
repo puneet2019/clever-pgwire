@@ -23,7 +23,7 @@ const E_LONG: U64 = 0xFFFF_FFFF_FFFF_FF05u64         // over what a field can sa
 const E_SIZE: U64 = 0xFFFF_FFFF_FFFF_FF10u64         // a length field below 4 or over the limit
 const E_MALFORMED: U64 = 0xFFFF_FFFF_FFFF_FF11u64    // a body that breaks its message's format
 const E_UNEXPECTED: U64 = 0xFFFF_FFFF_FFFF_FF12u64   // a message that does not fit here
-const E_UNSUPPORTED: U64 = 0xFFFF_FFFF_FFFF_FF13u64  // COPY, a function call, an auth code not spoken
+const E_UNSUPPORTED: U64 = 0xFFFF_FFFF_FFFF_FF13u64  // COPY not asked for, a function call, an auth code not spoken
 const E_REFUSED: U64 = 0xFFFF_FFFF_FFFF_FF14u64      // an ErrorResponse to SSLRequest
 const E_AUTH: U64 = 0xFFFF_FFFF_FFFF_FF15u64         // an authentication pgwire_init does not accept
 const E_NULL: U64 = 0xFFFF_FFFF_FFFF_FF18u64         // SQL NULL, or a field that is not there
@@ -48,8 +48,8 @@ const STEPS_MAX: U64 = 12u64                 // messages with a reply in one req
 // The largest length field the server reads (PostgreSQL 17 sources; docs/DESIGN.md "Writing"):
 // over it the server closes the connection without a word.
 const SEND_STARTUP: U64 = 10004u64           // StartupMessage
-const SEND_SHORT: U64 = 10000u64             // Describe, Close, Execute
-const SEND_LONG: U64 = 0x3FFF_FFFEu64        // Query, Parse, Bind
+const SEND_SHORT: U64 = 10000u64             // Describe, Close, Execute, CopyFail
+const SEND_LONG: U64 = 0x3FFF_FFFEu64        // Query, Parse, Bind, CopyData
 const SEND_PASSWORD: U64 = 65535u64          // PasswordMessage, GSSResponse
 const SEND_SASL: U64 = 1024u64               // SASLInitialResponse, SASLResponse
 
@@ -74,6 +74,10 @@ const MSG_ROW: U64 = 68u64                   // D  DataRow
 const MSG_COMPLETE: U64 = 67u64              // C  CommandComplete
 const MSG_EMPTY: U64 = 73u64                 // I  EmptyQueryResponse
 const MSG_SUSPENDED: U64 = 115u64            // s  PortalSuspended
+const MSG_COPY_IN: U64 = 71u64               // G  CopyInResponse
+const MSG_COPY_OUT: U64 = 72u64              // H  CopyOutResponse
+const MSG_COPY_DATA: U64 = 100u64            // d  CopyData
+const MSG_COPY_DONE: U64 = 99u64             // c  CopyDone
 const MSG_ROW_PART: U64 = 0x144u64           // reserved, never given: a part of a DataRow
 
 // ---- an event: EV_WORDS words ---------------------------------------------------------------
@@ -120,6 +124,7 @@ const WAIT_NOTHING: U64 = 0u64               // no reply is owed
 const WAIT_REPLY: U64 = 1u64                 // a reply is on its way: receive
 const WAIT_FLUSH: U64 = 2u64                 // the server may hold replies back: send Flush or Sync
 const WAIT_SYNC: U64 = 3u64                  // the server discards all but a Sync: send one
+const WAIT_COPY: U64 = 4u64                  // the server reads COPY data: send it, or its end
 
 // ---- what pgwire_put_describe and pgwire_put_close name ---------------------------------------
 
@@ -159,6 +164,8 @@ internal const ST_SYNCED: U64 = 15u64        // the newest request with a Sync, 
 internal const ST_FLUSHED: U64 = 16u64       // the newest Sync, Query or Flush is in it or before it
 internal const ST_FLUSHED_AT: U64 = 17u64    // its messages with a reply up to there
 internal const ST_PLACE: U64 = 18u64         // the oldest request's messages that are answered
+internal const ST_COPY: U64 = 19u64          // the newest request with a COPY that has no answer yet
+internal const ST_READS: U64 = 20u64         // 1: the server reads that COPY's data
 internal const ST_MAGIC_V: U64 = 0x7067_7769_7265_7631u64   // "pgwirev1"
 
 internal const PH_AUTH: U64 = 1u64           // the startup message is out, AuthenticationOk awaited

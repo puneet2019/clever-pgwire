@@ -28,6 +28,7 @@ fun connection(
   r = r ^ pgwire_next(st, q, buf, at, end, ev, cols)
   r = r ^ pgwire_rows(st1, q1, buf, at, end, ev, spans, width)
   r = r ^ pgwire_track(st, q, out, at, end)
+  r = r ^ pgwire_track_copy(st, q, out, at, end)
   r = r ^ pgwire_pending(st1)
   r = r ^ pgwire_queued(st1)
   r = r ^ pgwire_wait(st1)
@@ -109,6 +110,10 @@ fun write(
   r = r ^ pgwire_put_execute(out, at, portal, max_rows)
   r = r ^ pgwire_put_sync(out, at)
   r = r ^ pgwire_put_flush(out, at)
+  r = r ^ pgwire_put_copy_data(out, at, values)
+  r = r ^ pgwire_put_copy_head(out, at, count)
+  r = r ^ pgwire_put_copy_done(out, at)
+  r = r ^ pgwire_put_copy_fail(out, at, name)
   r = r ^ pgwire_put_terminate(out, at)
   r
 }

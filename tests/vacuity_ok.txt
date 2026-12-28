@@ -11,3 +11,6 @@ span_inside bv (the guard is false only for a span inside the buffer of exactly 
 track_keeps_error witness=poison_example (arrays are outside the solver's fragment)
 int4_inside witness=int4_example (the sampler seldom draws a span of 4 bytes inside the buffer)
 row_size_value bv (the guard is false only for a length field of 6 or more, at most the limit, in the bytes there, and a count equal to the width)
+copy_only_where_asked bv (the guard is false only at step = STEP_COPY_OUT, tag = MSG_COPY_DATA or MSG_COPY_DONE)
+copy_word_last bv (the guard is false only for a word whose last step is Execute with pushed right behind it)
+copy_word_keeps bv (as copy_word_last)

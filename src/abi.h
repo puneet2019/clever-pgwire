@@ -20,7 +20,7 @@
 #define CLEVER_PGWIRE_E_SIZE 0xFFFFFFFFFFFFFF10u /* a length field below 4 or over the limit */
 #define CLEVER_PGWIRE_E_MALFORMED 0xFFFFFFFFFFFFFF11u /* a body that breaks its message's format */
 #define CLEVER_PGWIRE_E_UNEXPECTED 0xFFFFFFFFFFFFFF12u /* a message that does not fit here */
-#define CLEVER_PGWIRE_E_UNSUPPORTED 0xFFFFFFFFFFFFFF13u /* COPY, a function call, an auth code not spoken */
+#define CLEVER_PGWIRE_E_UNSUPPORTED 0xFFFFFFFFFFFFFF13u /* COPY not asked for, a function call, an auth code not spoken */
 #define CLEVER_PGWIRE_E_REFUSED 0xFFFFFFFFFFFFFF14u /* an ErrorResponse to SSLRequest */
 #define CLEVER_PGWIRE_E_AUTH 0xFFFFFFFFFFFFFF15u /* an authentication pgwire_init does not accept */
 #define CLEVER_PGWIRE_E_NULL 0xFFFFFFFFFFFFFF18u /* SQL NULL, or a field that is not there */
@@ -41,8 +41,8 @@
 
 /* the greatest length field the server reads (PostgreSQL 17 sources) */
 #define CLEVER_PGWIRE_SEND_STARTUP 10004u /* StartupMessage */
-#define CLEVER_PGWIRE_SEND_SHORT 10000u /* Describe, Close, Execute */
-#define CLEVER_PGWIRE_SEND_LONG 0x3FFFFFFEu /* Query, Parse, Bind */
+#define CLEVER_PGWIRE_SEND_SHORT 10000u /* Describe, Close, Execute, CopyFail */
+#define CLEVER_PGWIRE_SEND_LONG 0x3FFFFFFEu /* Query, Parse, Bind, CopyData */
 #define CLEVER_PGWIRE_SEND_PASSWORD 65535u /* PasswordMessage, GSSResponse */
 #define CLEVER_PGWIRE_SEND_SASL 1024u /* SASLInitialResponse, SASLResponse */
 
@@ -66,6 +66,10 @@
 #define CLEVER_PGWIRE_MSG_COMPLETE 67u /* C  CommandComplete */
 #define CLEVER_PGWIRE_MSG_EMPTY 73u /* I  EmptyQueryResponse */
 #define CLEVER_PGWIRE_MSG_SUSPENDED 115u /* s  PortalSuspended */
+#define CLEVER_PGWIRE_MSG_COPY_IN 71u /* G  CopyInResponse */
+#define CLEVER_PGWIRE_MSG_COPY_OUT 72u /* H  CopyOutResponse */
+#define CLEVER_PGWIRE_MSG_COPY_DATA 100u /* d  CopyData */
+#define CLEVER_PGWIRE_MSG_COPY_DONE 99u /* c  CopyDone */
 #define CLEVER_PGWIRE_MSG_ROW_PART 0x144u /* reserved, never given: a part of a DataRow */
 
 /* an event: EV_WORDS words */
@@ -108,6 +112,7 @@
 #define CLEVER_PGWIRE_WAIT_REPLY 1u /* a reply is on its way: receive */
 #define CLEVER_PGWIRE_WAIT_FLUSH 2u /* the server may hold replies back: send Flush or Sync */
 #define CLEVER_PGWIRE_WAIT_SYNC 3u /* the server discards all but a Sync: send one */
+#define CLEVER_PGWIRE_WAIT_COPY 4u /* the server reads COPY data: send it, or its end */
 
 /* what pgwire_put_describe and pgwire_put_close name */
 #define CLEVER_PGWIRE_OF_PORTAL 80u /* P */

@@ -7,7 +7,13 @@ package pipelinetest
 // in random pieces. The model says for every message which request it answers, whether it is
 // that request's last, which requests were skipped, which message of the request an error is
 // about and where its group began; and between any two messages how many requests are pending,
-// and whether waiting without a Sync makes sense. Then the same streams with bytes changed: any result is
+// and whether waiting without a Sync makes sense.
+//
+// Among the requests are COPYs: into the server (the client ends the data by CopyDone or, now and
+// then, by CopyFail, in the buffer of the next request; the server may fail before, or while it
+// reads, and the client may have sent the end before it sees that), out of it, and of a file. As
+// long as one has no answer, and while the server reads, the model lets nothing be announced, and
+// each time it is tried it must be refused and change nothing. Then the same streams with bytes changed: any result is
 // allowed but a trap, a span outside the bytes received, or a cursor that stands still.
 // `pipelinetest [ROUNDS [SEED]]`; exits 1 if any check fails.
 import pgwire.*
@@ -55,7 +61,9 @@ fun expect(x: &mut Buf<U64>, kind: U64, req: U64, done: Bool, need: U64, from: U
 // What an error is about, for the message expected last.
 fun about(x: &mut Buf<U64>, letter: U8, place: U64, group: U64) {
   val e = x.len - X_WORDS
-  x[e + X_STEP] = if (letter == 89u8) { 83u64 } else if (letter == 83u8) { 68u64 } else {
+  x[e + X_STEP] = if (letter == 89u8) { 83u64 } else if (letter == 83u8) { 68u64 } else if (isCopy(
+    letter
+  )) { 69u64 } else {
     letter.toU64()
   }
   x[e + X_PLACE] = place
@@ -94,6 +102,49 @@ fun noise(b: &mut Buf<U8>, x: &mut Buf<U64>, s: &mut U64, need: U64) {
     b.append(b"A\x00\x00\x00\x0C\x00\x00\x00\x09c\x00x\x00")
     expect(x, 65u64, 0u64, false, need, 0u64, 0u64)
   }
+}
+
+// The Execute of a COPY: into the server, out of it, of a file.
+fun isCopy(k: U8): Bool = k == 73u8 || k == 79u8 || k == 70u8
+
+fun copyAnswer(b: &mut Buf<U8>, x: &mut Buf<U64>, kind: U8, r: U64) {
+  b.push(kind)
+  b.append(b"\x00\x00\x00\x0B\x01\x00\x02\x00\x01\x00\x01")
+  expect(x, kind.toU64(), r, false, r, 0u64, 0u64)
+}
+
+// The replies of a COPY k, the last step of request r, all good. cut: an error ends it; that the
+// caller writes. Gives the request that must be announced by the last reply: r, or for a COPY into
+// the server r + 1, whose buffer begins with the end of the data.
+fun copyReplies(b: &mut Buf<U8>, x: &mut Buf<U64>, s: &mut U64, k: U8, r: U64, cut: Bool,
+  gaveUp: Bool): U64 {
+  if (cut && below(s, 3u64) == 0u64) { return r }
+  if (k == 73u8) {
+    copyAnswer(b, x, 71u8, r)
+    noise(b, x, s, r)
+    if (cut) { return r }
+    if (gaveUp) { return r + 1u64 }
+    b.append(b"C\x00\x00\x00\x0BCOPY 1\x00")
+    expect(x, 67u64, r, true, r + 1u64, 0u64, 0u64)
+    return r + 1u64
+  }
+  if (k == 79u8) {
+    copyAnswer(b, x, 72u8, r)
+    for (i in 0u64 until below(s, 4u64)) {
+      b.append(b"d\x00\x00\x00\x06ab")
+      expect(x, 100u64, r, false, r, 0u64, 0u64)
+      noise(b, x, s, r)
+    }
+    if (cut && below(s, 2u64) == 0u64) { return r }
+    bare(b, 99u8)
+    expect(x, 99u64, r, false, r, 0u64, 0u64)
+    if (cut) { return r }
+  }
+  if (!cut) {
+    b.append(b"C\x00\x00\x00\x0BCOPY 1\x00")
+    expect(x, 67u64, r, true, r, 0u64, 0u64)
+  }
+  r
 }
 
 // The replies of step k ('P' 'B' 'S' 'D' 'E' 'C' 'Y' = Sync 'Q') of request r, all good; last:
@@ -158,6 +209,12 @@ fun answer(b: &mut Buf<U8>, x: &mut Buf<U64>, s: &mut U64, k: U8, r: U64, last: 
 // The steps of request r, as letters. mode 0: a Sync ends every request; 1: only `final` ones.
 fun steps(s: &mut U64, mode: U64, final: Bool): Bytes {
   var k = Bytes()
+  if (!final && below(s, 8u64) == 0u64) {
+    val c = below(s, 6u64)
+    k.append(if (c == 0u64) { b"PSPBI" } else if (c == 1u64) { b"PBO" } else if (c == 2u64) { b"F" } else if (
+      c == 3u64) { b"BO" } else { b"BI" })
+    return k
+  }
   val c = below(s, 8u64)
   if (c < 4u64) { k.append(b"BE") } else if (c == 4u64) { k.append(b"PS") } else if (c == 5u64) { k.append(b"PBDE") } else if (c == 6u64) { k.append(if (below(
     s,
@@ -173,22 +230,22 @@ fun steps(s: &mut U64, mode: U64, final: Bool): Bytes {
 }
 
 // Does a Flush follow message j, an Execute, of the request k? In BECBE after the first one.
-fun flushAfter(k: &Bytes, j: U64): Bool =
-  k[j] == 69u8 && ((k.len + j) % 4u64 == 2u64 || ((k.len + j) % 4u64 == 3u64 && k.len > 2u64))
+fun flushAfter(k: &Bytes, j: U64): Bool = isCopy(k[j])
+  || k[j] == 69u8 && ((k.len + j) % 4u64 == 2u64 || ((k.len + j) % 4u64 == 3u64 && k.len > 2u64))
 
-// The messages of a request into o; their length.
-fun send(o: &mut Bytes, k: &Bytes): U64 {
+// The messages of a request into o, from p on; the position after them.
+fun send(o: &mut Bytes, at: U64, k: &Bytes): U64 {
   val f: Array<U16, 1> = [1u16]
   val nof: Array<U16, 0> = []
   val nty: Array<U32, 0> = []
-  var p = 0u64
+  var p = at
   for (j in 0u64 until k.len) {
     val c = k[j]
     if (c == 80u8) { p = pgwire_put_parse(o, p, b"s", b"SELECT $1", nty) }
     if (c == 66u8) { p = pgwire_put_bind(o, p, b"", b"s", nof, b"", 0u64, f) }
     if (c == 83u8) { p = pgwire_put_describe(o, p, OF_STATEMENT, b"s") }
     if (c == 68u8) { p = pgwire_put_describe(o, p, OF_PORTAL, b"") }
-    if (c == 69u8) { p = pgwire_put_execute(o, p, b"", 0u64) }
+    if (c == 69u8 || isCopy(c)) { p = pgwire_put_execute(o, p, b"", 0u64) }
     if (c == 67u8) { p = pgwire_put_close(o, p, OF_PORTAL, b"") }
     if (c == 89u8) { p = pgwire_put_sync(o, p) }
     if (c == 81u8) { p = pgwire_put_query(o, p, b"SELECT 1") }
@@ -199,8 +256,8 @@ fun send(o: &mut Bytes, k: &Bytes): U64 {
 
 // The server's side of all requests: its bytes and what the client must be told. end: the
 // message before which it ends the session (in all, from 0), if it comes to that.
-fun serve(b: &mut Buf<U8>, x: &mut Buf<U64>, s: &mut U64, reqs: &Buf<Bytes>, fail: U64,
-  end: U64) {
+fun serve(b: &mut Buf<U8>, x: &mut Buf<U64>, s: &mut U64, reqs: &Buf<Bytes>, gives: &Buf<Bool>,
+  fail: U64, end: U64, copies: &mut U64) {
   var skipping = false
   var failed = 0u64
   var group = 1u64                                 // the first request since the last ReadyForQuery
@@ -240,15 +297,21 @@ fun serve(b: &mut Buf<U8>, x: &mut Buf<U64>, s: &mut U64, reqs: &Buf<Bytes>, fai
           expect(x, 90u64, r, true, r, if (m == 0u64) { 0u64 } else { failed + 1u64 }, m)
         }
       } else {
-        val bad = below(s, 100u64) < fail
+        val cut = below(s, 100u64) < fail
         noise(b, x, s, r - (if (j == 0u64) { 1u64 } else { 0u64 }))
-        if (k != 89u8) { answer(b, x, s, k, r, last, bad) }
+        val gaveUp = k == 73u8 && gives[i]
+        var by = r                                 // the request that must be announced by an error
+        if (isCopy(k)) {
+          copies = copies + 1u64
+          by = copyReplies(b, x, s, k, r, cut, gaveUp)
+        } else if (k != 89u8) { answer(b, x, s, k, r, last, cut) }
         val ends = k == 89u8 || k == 81u8
+        val bad = cut || gaveUp
         if (bad) {
           // an error is the request's last reply unless its own Sync is still to come
           failure(b)
           val more = ends || reqs[i][n - 1u64] == 89u8
-          expect(x, 69u64, r, !more, r, 0u64, 0u64)
+          expect(x, 69u64, r, !more, by, 0u64, 0u64)
           about(x, k, j, group)
           if (!ends) { skipping = true; failed = r }
         }
@@ -275,17 +338,41 @@ fun start(st: &mut Array<U64, 24>, q: &mut Array<U64, 32>, ev: &mut Array<U64, 1
   a == 0u64 && b == 9u64 && c == 6u64
 }
 
-// Announces request r + 1; 0 when it got that number.
-fun announce(st: &mut Array<U64, 24>, q: &mut Array<U64, 32>, reqs: &Buf<Bytes>, r: U64): U64 {
+// Announces request r + 1; 0 when it got that number. end: 0, or its buffer begins with a CopyDone
+// (1) or a CopyFail (2).
+fun announce(st: &mut Array<U64, 24>, q: &mut Array<U64, 32>, reqs: &Buf<Bytes>, r: U64,
+  end: U64): U64 {
   var o = [0u8; 512]
-  val n = send(o, reqs[r])
+  var n = 0u64
+  if (end == 1u64) { n = pgwire_put_copy_done(o, n) }
+  if (end == 2u64) { n = pgwire_put_copy_fail(o, n, b"why") }
+  n = send(o, n, reqs[r])
   if (n >= PGWIRE_ERR) { return n }
-  val got = pgwire_track(st, q, o, 0u64, n)
-  if (got == r + 1u64) { 0u64 } else if (got == E_FULL) { E_FULL } else { 1u64 }
+  val got = if (isCopy(reqs[r][reqs[r].len - 1u64])) { pgwire_track_copy(st, q, o, 0u64, n) } else {
+    pgwire_track(st, q, o, 0u64, n)
+  }
+  if (got == r + 1u64) { 0u64 } else if (got == E_FULL || got == E_STATE) { got } else { 1u64 }
+}
+
+// Is request r + 1 refused with E_STATE, with an end of data and without, and nothing changed?
+// reads: with one it would be taken.
+fun refused(st: &mut Array<U64, 24>, q: &mut Array<U64, 32>, reqs: &Buf<Bytes>, r: U64,
+  reads: Bool): Bool {
+  var s2: Array<U64, 24> = [0; 24]
+  var q2: Array<U64, 32> = [0; 32]
+  s2.copyFrom(st)
+  q2.copyFrom(q)
+  if (announce(st, q, reqs, r, 0u64) != E_STATE) { return false }
+  if (!reads && announce(st, q, reqs, r, 1u64) != E_STATE) { return false }
+  if (pgwire_track(st, q, b"H\x00\x00\x00\x04", 0u64, 5u64) != E_STATE) { return false }
+  for (i in 0u64 until 24u64) { if (st[i] != s2[i]) { return false } }
+  for (i in 0u64 until 32u64) { if (q[i] != q2[i]) { return false } }
+  true
 }
 
 // Reads b against x. 0, or the number of the check that failed.
-partial fun follow(b: &Bytes, x: &Buf<U64>, reqs: &Buf<Bytes>, s: &mut U64, held: &mut U64): U64 {
+partial fun follow(b: &Bytes, x: &Buf<U64>, reqs: &Buf<Bytes>, gives: &Buf<Bool>, s: &mut U64,
+  held: &mut U64, stops: &mut U64): U64 {
   var st: Array<U64, 24> = [0; 24]
   var q: Array<U64, 32> = [0; 32]
   var ev: Array<U64, 12> = [0; 12]
@@ -303,14 +390,29 @@ partial fun follow(b: &Bytes, x: &Buf<U64>, reqs: &Buf<Bytes>, s: &mut U64, held
   var pushed = 0u64                                // the request with the newest Sync, Query or
   var pushedAt = 0u64                              // Flush, and its messages up to there
   var place = 0u64                                 // the messages of request before + 1 answered
+  var asked1 = false                               // the newest request is a COPY without an answer
+  var reads = false                                // and one whose data the server reads
   while (i * X_WORDS < x.len) {
     val e = i * X_WORDS
     while (sent < x[e + X_NEED] || (sent < reqs.len && below(
       s,
       3u64
     ) == 0u64 && pgwire_queued(st) + 1u64 < CAP)) {
-      if (announce(st, q, reqs, sent) != 0u64) { return 2u64 }
+      // what would come behind a COPY: only when an error before it is known and no Sync is out
+      if ((asked1 || reads) && !(over == 1u64 && synced <= before)) {
+        if (!refused(st, q, reqs, sent, reads)) { return 21u64 }
+        stops = stops + 1u64
+        if (!reads) { if (sent < x[e + X_NEED]) { return 22u64 } else { break } }
+      }
+      val how = if (!reads) { 0u64 } else if (gives[sent - 1u64]) { 2u64 } else { 1u64 }
+      if (announce(st, q, reqs, sent, how) != 0u64) { return 2u64 }
+      if (reads) {
+        pushed = sent                              // the Flush of the COPY was for its answer
+        pushedAt = place
+      }
+      reads = false
       val z = reqs[sent][reqs[sent].len - 1u64]
+      asked1 = isCopy(z)
       if (z == 89u8) { synced = sent + 1u64 }
       for (j in 0u64 until reqs[sent].len) {
         val c = reqs[sent][j]
@@ -324,10 +426,11 @@ partial fun follow(b: &Bytes, x: &Buf<U64>, reqs: &Buf<Bytes>, s: &mut U64, held
     if (pgwire_pending(st) != sent - before) { return 13u64 }
     if (pgwire_queued(st) != sent - before + over) { return 14u64 }
     val w = pgwire_wait(st)
+    if ((w == WAIT_COPY) != reads) { return 23u64 }
     if ((w == WAIT_NOTHING) != (sent == before && over == 0u64)) { return 15u64 }
     if ((w == WAIT_SYNC) != (over == 1u64 && synced <= before)) { return 16u64 }
     val asked = pushed > before + 1u64 || (pushed == before + 1u64 && place < pushedAt)
-    if ((w == WAIT_FLUSH) != (over == 0u64 && sent > before && !asked)) { return 20u64 }
+    if ((w == WAIT_FLUSH) != (over == 0u64 && sent > before && !asked && !reads)) { return 20u64 }
     if (w == WAIT_FLUSH && place > 0u64) { held = held + 1u64 }
     val r = pgwire_next(st, q, b, at, end, ev, cols)
     if (r >= PGWIRE_ERR) { return 3u64 }
@@ -358,6 +461,17 @@ partial fun follow(b: &Bytes, x: &Buf<U64>, reqs: &Buf<Bytes>, s: &mut U64, held
         return if (i * X_WORDS + X_WORDS == x.len && at + r == b.len
             && pgwire_wait(st) == WAIT_NOTHING &&
             pgwire_error(st) == E_ENDED) { 0u64 } else { 19u64 }
+      }
+      if (ev[EV_KIND] == MSG_COPY_IN || ev[EV_KIND] == MSG_COPY_OUT) {
+        if (ev[EV_A] != 1u64 || ev[EV_B] != 2u64) { return 24u64 }
+      }
+      if (ev[EV_KIND] == MSG_COPY_DATA && (ev[EV_LEN] != 2u64 || b[ev[EV_AT]] != 97u8)) { return 25u64 }
+      if (ev[EV_REQ] != 0u64 && ev[EV_REQ] == sent) {
+        val kind = ev[EV_KIND]
+        reads = kind == MSG_COPY_IN
+        if (kind == MSG_COPY_IN || kind == MSG_COPY_OUT || kind == MSG_COMPLETE || kind == MSG_ERROR) {
+          if (kind != MSG_COMPLETE || ev[EV_DONE] == 1u64) { asked1 = false }
+        }
       }
       if (ev[EV_REQ] != 0u64) {
         over = 0u64
@@ -405,7 +519,15 @@ partial fun survive(b: &Bytes, reqs: &Buf<Bytes>, s: &mut U64, errors: &mut U64)
   var newest = 0u64                                // the request of the last reply
   while (true) {
     while (sent < reqs.len && pgwire_queued(st) + 1u64 < CAP) {
-      if (announce(st, q, reqs, sent) != 0u64) { return 2u64 }
+      val a = announce(
+        st,
+        q,
+        reqs,
+        sent,
+        if (pgwire_wait(st) == WAIT_COPY) { 1u64 + below(s, 2u64) } else { 0u64 }
+      )
+      if (a == E_STATE) { break }                  // behind a COPY
+      if (a != 0u64) { return 2u64 }
       sent = sent + 1u64
     }
     cols.fill(0u64)
@@ -446,10 +568,13 @@ partial fun main(io: Io): U8 {
   var mutants = 0u64
   var fatals = 0u64
   var held = 0u64                                  // waits for a Flush inside a request
+  var copies = 0u64
+  var stops = 0u64                                 // requests refused behind a COPY
   for (round in 0u64 until rounds) {
     val mode = round % 2u64
     val fail = (round / 2u64 % 4u64) * 8u64        // 0, 8, 16 or 24 errors in a hundred steps
     var reqs = Buf<Bytes>()
+    var gives = Buf<Bool>()                        // is the data of the COPY ended by CopyFail?
     val n = below(s, 60u64) + 1u64
     var since = 0u64
     val every = below(s, 40u64) + 1u64
@@ -461,12 +586,13 @@ partial fun main(io: Io): U8 {
       since = if (reqs[i][k - 1u64] == 89u8) { 0u64 } else { since + 1u64 }
     }
     reqs.push(b"Y")                                 // a Sync alone
+    for (i in 0u64 until reqs.len) { gives.push(below(s, 5u64) == 0u64) }
     var b = Bytes()
     var x = Buf<U64>()
     val end = if (below(s, 4u64) == 0u64) { below(s, 4u64 * n) } else { PGWIRE_ERR }
-    serve(b, x, s, reqs, fail, end)
+    serve(b, x, s, reqs, gives, fail, end, copies)
     if (end != PGWIRE_ERR && x[x.len - X_WORDS + X_KIND] == 69u64) { fatals = fatals + 1u64 }
-    val r = follow(b, x, reqs, s, held)
+    val r = follow(b, x, reqs, gives, s, held, stops)
     if (r != 0u64) {
       out.println("FAIL  round $round: check $r")
       return 1u8
@@ -494,10 +620,11 @@ partial fun main(io: Io): U8 {
       mutants = mutants + 1u64
     }
   }
-  if (skips == 0u64 || errors == 0u64 || fatals == 0u64 || held == 0u64) {
-    out.println("FAIL  nothing was skipped, refused, ended or held")
+  if (skips == 0u64 || errors == 0u64 || fatals == 0u64 || held == 0u64 || copies == 0u64
+      || stops == 0u64) {
+    out.println("FAIL  nothing was skipped, refused, ended, held, copied or stopped")
     return 1u8
   }
-  out.println("$rounds rounds: $messages messages told apart, $skips requests skipped, $fatals sessions ended; $mutants changed streams, $errors refused")
+  out.println("$rounds rounds: $messages messages told apart, $skips requests skipped, $fatals sessions ended; $copies COPYs, $stops requests refused behind one; $mutants changed streams, $errors refused")
   0u8
 }

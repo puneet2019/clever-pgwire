@@ -269,7 +269,26 @@ internal fun writeExecute(o: &mut Bytes, at: U64, portal: &Bytes, maxRows: U64):
   at +% size
 }
 
-// A message that is its type byte and nothing more: Sync, Flush, Terminate.
+// The five bytes before `len` bytes of COPY data, which the caller puts behind them.
+internal fun writeCopyHead(o: &mut Bytes, at: U64, len: U64): U64 {
+  if (isErr(at)) { return at }
+  if (len > SEND_LONG || !sizeFits(5u64 +% len, SEND_LONG)) { return E_LONG }
+  val r = roomFor(o.len, at, 5u64)
+  if (r != 0u64) { return r }
+  begin(o, at, 100u64, 5u64 +% len)
+  at +% 5u64
+}
+
+internal fun writeCopyData(o: &mut Bytes, at: U64, piece: &Bytes): U64 {
+  if (isErr(at)) { return at }
+  if (longer(piece) || !sizeFits(5u64 +% piece.len, SEND_LONG)) { return E_LONG }
+  val r = roomFor(o.len, at, 5u64 +% piece.len)
+  if (r != 0u64) { return r }
+  begin(o, at, 100u64, 5u64 +% piece.len)
+  putBytes(o, at +% 5u64, piece)
+}
+
+// A message that is its type byte and nothing more: Sync, Flush, Terminate, CopyDone.
 internal fun writeBare(o: &mut Bytes, at: U64, tag: U64): U64 {
   if (isErr(at)) { return at }
   val r = roomFor(o.len, at, 5u64)

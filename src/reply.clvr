@@ -29,11 +29,18 @@ internal const STEP_QUERY_ROWS: U64 = 9u64    // after a RowDescription: DataRow
 internal const STEP_QUERY_FAILED: U64 = 10u64  // after an error: ReadyForQuery
 internal const STEP_SYNC_FAILED: U64 = 11u64  // after an error in Sync: ReadyForQuery
 internal const STEP_SKIPPING: U64 = 12u64     // after an error: the next Sync's ReadyForQuery
-internal const STEP_BAD: U64 = 31u64          // the reply does not fit; 13 to 30 are free
+internal const STEP_COPY: U64 = 13u64         // Execute of a COPY: one of its three answers
+internal const STEP_COPY_IN: U64 = 14u64      // the server reads data: nothing but an error
+internal const STEP_COPY_DONE: U64 = 15u64    // after our CopyDone: CommandComplete
+internal const STEP_COPY_FAILED: U64 = 16u64  // after our CopyFail: an error
+internal const STEP_COPY_OUT: U64 = 17u64     // CopyData.., CopyDone
+internal const STEP_COPY_SENT: U64 = 18u64    // after the server's CopyDone: CommandComplete
+internal const STEP_BAD: U64 = 31u64          // the reply does not fit; 19 to 30 are free
 
 // The step a frontend message adds, from its type byte and the byte after its length (which
 // tells a statement from a portal): STEP_NONE for Flush, STEP_BAD for a message that has no
-// place here (COPY, authentication, Terminate).
+// place here (CopyData, authentication, Terminate). CopyDone and CopyFail: copyEndSize. That an
+// Execute may open a COPY says copyWord.
 internal fun stepOf(tag: U64, kind: U64): U64 =
   if (tag == 66u64) {                            // B
     STEP_BIND
@@ -53,6 +60,25 @@ internal fun stepOf(tag: U64, kind: U64): U64 =
     STEP_QUERY
   } else if (tag == 72u64) {                     // H
     STEP_NONE
+  } else {
+    STEP_BAD
+  }
+
+// The same for the steps of a COPY. CommandComplete counts only when no data is owed: at once (a
+// COPY of a file on the server), after our CopyDone, or after the server's.
+internal fun copyNext(step: U64, tag: U64): U64 =
+  if (tag == MSG_ERROR) {
+    STEP_SKIPPING
+  } else if (tag == MSG_COMPLETE
+      && (step == STEP_COPY || step == STEP_COPY_DONE || step == STEP_COPY_SENT)) {
+    STEP_NONE
+  } else if (step == STEP_COPY && tag == MSG_COPY_IN) {
+    STEP_COPY_IN
+  } else if ((step == STEP_COPY && tag == MSG_COPY_OUT)
+      || (step == STEP_COPY_OUT && tag == MSG_COPY_DATA)) {
+    STEP_COPY_OUT
+  } else if (step == STEP_COPY_OUT && tag == MSG_COPY_DONE) {
+    STEP_COPY_SENT
   } else {
     STEP_BAD
   }
@@ -115,6 +141,8 @@ internal fun stepNext(step: U64, tag: U64): U64 =
     }
   } else if ((step == STEP_QUERY_FAILED || step == STEP_SYNC_FAILED) && tag == MSG_READY) {
     STEP_NONE
+  } else if (step >= STEP_COPY && step <= STEP_COPY_SENT) {
+    copyNext(step, tag)
   } else {
     STEP_BAD
   }
@@ -128,7 +156,7 @@ internal fun stepMessage(step: U64): U64 =
     66u64
   } else if (step == STEP_STATEMENT || step == STEP_PORTAL) {
     68u64
-  } else if (step == STEP_EXECUTE) {
+  } else if (step == STEP_EXECUTE || (step >= STEP_COPY && step <= STEP_COPY_SENT)) {
     69u64
   } else if (step == STEP_CLOSE) {
     67u64
@@ -175,6 +203,16 @@ internal fun wordLast(w: U64): U64 =
 
 // Does w wait for a Sync's ReadyForQuery?
 internal fun wordSyncs(w: U64): Bool = wordLast(w) == STEP_SYNC
+
+// The word of a request whose last message is an Execute that may open a COPY and that a Flush
+// follows (`pushed`: wordOf's); E_ARG for another request. The Flush is asked for because none
+// can be sent later: the server ignores it while it reads data.
+internal fun copyWord(w: U64, pushed: U64): U64 =
+  if (wordLast(w) != STEP_EXECUTE || pushed != wordTotal(w) +% 1u64) {
+    E_ARG
+  } else {
+    w | ((STEP_COPY ^ STEP_EXECUTE) << ((5u64 *% topOf(w & STEPS_MASK)) & 63u64))
+  }
 
 // The place in its request, from 0, of the message whose reply w waits for; for a request that
 // skips, of its Sync.
@@ -273,18 +311,76 @@ internal fun trackGate(magic: U64, err: U64, phase: U64): U64 =
     0u64
   }
 
+// The size of the CopyDone or CopyFail at b[at, end); 0 when something else is there, E_ARG when
+// it breaks its format. One that ends behind `end` wordOf refuses, which reads on after it.
+internal fun copyEndSize(b: &Bytes, at: U64, end: U64): U64 {
+  if (at >= end || end > b.len) { return 0u64 }
+  val tag = rd8(b, at)
+  if (tag != 99u64 && tag != 102u64) { return 0u64 }
+  val n = rd32(b, at +% 1u64)
+  if (n < 4u64 || (n == 4u64) != (tag == 99u64)) { return E_ARG }
+  n +% 1u64
+}
+
+// Can messages be sent now, as far as a COPY goes? 0 or E_STATE. ends: they begin with CopyDone
+// or CopyFail. copy, reads: the state's words of those names; the others as in waitOf.
+//
+// While the server reads data it ends the session at any message that is not COPY's, and ignores
+// a Sync, whose answer would never come. So nothing goes behind a COPY until its answer is
+// there, and nothing but its end while data is read; unless the COPY is known to be skipped.
+internal fun copyGate(copy: U64, reads: U64, head: U64, tail: U64, over: U64, synced: U64,
+  ends: Bool): U64 =
+  if (reads == 1u64) {
+    if (ends) { 0u64 } else { E_STATE }
+  } else if (ends) {
+    E_STATE
+  } else if (copy != 0u64 && copy +% 1u64 == tail && !(over == 1u64 && synced <= head)) {
+    E_STATE
+  } else {
+    0u64
+  }
+
+// The caller's CopyDone (done) or CopyFail: the oldest request, whose data the server reads,
+// waits for its last reply, which the server may hold back: the Flush before was for the
+// CopyInResponse.
+private fun endCopy(st: &mut Array<U64, 24>, q: &mut Slice<U64>, done: Bool) {
+  val r = st[ST_HEAD]
+  val s = if (done) { STEP_COPY_DONE } else { STEP_COPY_FAILED }
+  setEntry(q, r, st[ST_CAP], wordNext(entry(q, r, st[ST_CAP]), s))
+  st[ST_COPY] = 0u64
+  st[ST_READS] = 0u64
+  st[ST_FLUSHED] = r
+  st[ST_FLUSHED_AT] = st[ST_PLACE]
+}
+
 // Queues the request the messages at b[at, end) make; its number, or 0 when none of them has a
-// reply (only Flush). On an error nothing is queued.
+// reply (only Flush). copy: the last of them may open a COPY. On an error nothing is queued.
 internal fun trackRequest(st: &mut Array<U64, 24>, q: &mut Slice<U64>, b: &Bytes, at: U64,
-  end: U64): U64 {
+  end: U64, copy: Bool): U64 {
   val g = trackGate(st[ST_MAGIC], st[ST_ERR], st[ST_PHASE])
   if (g != 0u64) { return g }
   val cap = st[ST_CAP]
   if (q.len != cap) { return E_ARG }
-  var pushed: Array<U64, 1> = [0; 1]
-  val w = wordOf(b, at, end, pushed)
-  if (isErr(w)) { return w }
   val tail = st[ST_TAIL]
+  val m = copyEndSize(b, at, end)
+  if (isErr(m)) { return m }
+  val c = copyGate(
+    st[ST_COPY],
+    st[ST_READS],
+    st[ST_HEAD],
+    tail,
+    st[ST_OVER],
+    st[ST_SYNCED],
+    m != 0u64
+  )
+  if (c != 0u64) { return c }
+  var pushed: Array<U64, 1> = [0; 1]
+  val x = wordOf(b, at +% m, end, pushed)
+  if (isErr(x)) { return x }
+  val w = if (copy) { copyWord(x, pushed[0u64]) } else { x }
+  if (isErr(w)) { return w }
+  if (w != 0u64 && (!queueRoom(st[ST_HEAD], tail, cap, w) || tail >= PGWIRE_ERR)) { return E_FULL }
+  if (m != 0u64) { endCopy(st, q, m == 5u64) }
   if (w == 0u64) {
     if (pushed[0u64] != 0u64) {
       st[ST_FLUSHED] = tail
@@ -292,10 +388,10 @@ internal fun trackRequest(st: &mut Array<U64, 24>, q: &mut Slice<U64>, b: &Bytes
     }
     return 0u64
   }
-  if (!queueRoom(st[ST_HEAD], tail, cap, w) || tail >= PGWIRE_ERR) { return E_FULL }
   setEntry(q, tail, cap, w)
   st[ST_TAIL] = tail +% 1u64
   if (wordSyncs(w)) { st[ST_SYNCED] = tail }
+  if (copy) { st[ST_COPY] = tail }
   if (pushed[0u64] != 0u64) {
     st[ST_FLUSHED] = tail
     st[ST_FLUSHED_AT] = pushed[0u64] -% 1u64

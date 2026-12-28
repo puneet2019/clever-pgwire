@@ -41,6 +41,10 @@ internal fun lengthFits(tag: U64, n: U64): Bool =
     n == 12u64
   } else if (tag == MSG_VERSION) {
     n >= 12u64
+  } else if (tag == MSG_COPY_IN || tag == MSG_COPY_OUT) {
+    n >= 7u64
+  } else if (tag == MSG_COPY_DONE) {
+    n == 4u64
   } else {
     true
   }
@@ -208,6 +212,18 @@ internal fun checkFields(b: &Bytes, at: U64, end: U64, n: U64): U64 {
   if (p == end) { 0u64 } else { E_MALFORMED }
 }
 
+// The format codes of n columns of a COPY fill b[at, end): 0 or E_MALFORMED. all: the format of
+// the whole, 0 text or 1 binary; in text every column's is 0.
+internal fun checkCopy(b: &Bytes, at: U64, end: U64, all: U64, n: U64): U64 {
+  if (all > 1u64 || at > end || end -% at != 2u64 *% n) { return E_MALFORMED }
+  var p = at
+  for (i in 0u64 until n) {
+    if (rd16(b, p) > all) { return E_MALFORMED }
+    p = p +% 2u64
+  }
+  0u64
+}
+
 // The field `code` of an ErrorResponse or NoticeResponse body b[at, end): the offset of its
 // value; `end` when it has none; E_MALFORMED when the body is not fields and a zero byte. The
 // whole body is read for a code of 0, which no field has.
@@ -336,6 +352,11 @@ internal fun readBody(b: &Bytes, p: U64, e: U64, tag: U64, ev: &mut Array<U64, 1
     set3(ev, rd32(b, p), n, 0u64)
     return checkStrings(b, p +% 8u64, e, n)
   }
+  if (tag == MSG_COPY_IN || tag == MSG_COPY_OUT) {
+    val n = rd16(b, p +% 1u64)
+    set3(ev, rd8(b, p), n, 0u64)
+    return checkCopy(b, p +% 3u64, e, ev[EV_A], n)
+  }
   0u64
 }
 
@@ -434,6 +455,10 @@ internal fun matchReply(st: &mut Array<U64, 24>, q: &mut Slice<U64>, tag: U64,
   if (tag == MSG_ERROR) { failedAt(st, q, r, ev) }
   val next = wordNext(w, s)
   if (next != w) { setEntry(q, r, cap, next) }
+  if (st[ST_COPY] == r && wordStep(w) >= STEP_COPY) {  // the newest COPY is answered: data, or not
+    st[ST_READS] = if (s == STEP_COPY_IN) { 1u64 } else { 0u64 }
+    if (s != STEP_COPY_IN) { st[ST_COPY] = 0u64 }
+  }
   if (wordDone(next)) {
     st[ST_HEAD] = r +% 1u64
     st[ST_PLACE] = 0u64
@@ -458,8 +483,8 @@ private inline fun replyFits(st: &Array<U64, 24>, q: &Slice<U64>, tag: U64): Boo
   if (step == STEP_SKIPPING) { tag == MSG_READY } else { stepNext(step, tag) != STEP_BAD }
 }
 
-// Is `tag` a message of a sub-protocol this library does not speak: COPY (G H W d c) or a
-// function call (V)?
+// Is `tag` a message of a sub-protocol: COPY (G H W d c), which only a request of
+// pgwire_track_copy takes (W, CopyBothResponse, none), or a function call (V)?
 internal fun isUnsupported(tag: U64): Bool = tag == 71u64 || tag == 72u64 || tag == 87u64
   || tag == 100u64 || tag == 99u64 || tag == 86u64
 

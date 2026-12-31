@@ -9184,7 +9184,7 @@ uint64_t clv_f123_pgwire__nextRows(const uint8_t *restrict v0_st, const uint8_t 
   uint64_t v77_t = 0;
   uint64_t v78_u = 0;
   uint64_t v79_j = 0;
-  uint64_t v80_c_1 = 0;
+  uint64_t v80_c_5 = 0;
   bool v81_t = 0;
   uint64_t v82_call = 0;
   uint64_t v83_t = 0;
@@ -9676,12 +9676,12 @@ uint64_t clv_f123_pgwire__nextRows(const uint8_t *restrict v0_st, const uint8_t 
       }
       v77_t = v38_p + UINT64_C(7);
       v79_j = v39_k;
-      v80_c_1 = UINT64_C(0);
+      v80_c_5 = UINT64_C(0);
       v78_u = v77_t;
       { /* block for_end4 */
         L19_for5:; /* loop for5 */
         {
-          v81_t = v80_c_1 >= v10_width;
+          v81_t = v80_c_5 >= v10_width;
           if (v81_t) goto L18_for_end4;
           v241_at = v78_u;
           { /* block inl_239_exit */
@@ -9734,7 +9734,7 @@ uint64_t clv_f123_pgwire__nextRows(const uint8_t *restrict v0_st, const uint8_t 
           }
           L22_inl_254_exit:;
           v85_t = v79_j + UINT64_C(2);
-          v80_c_1 = v80_c_1 + UINT64_C(1);
+          v80_c_5 = v80_c_5 + UINT64_C(1);
           v79_j = v85_t;
           v78_u = v86_call;
           goto L19_for5;

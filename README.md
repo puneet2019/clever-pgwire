@@ -1,7 +1,7 @@
 # clever-pgwire
 
 The client's side of the PostgreSQL frontend/backend protocol 3.0 as a sans-I/O engine in pure
-CleverLang 0.4.3 or later (0 C implementation files, 0 `unsafe` in `src/`).
+CleverLang 0.5.0 or later (0 C implementation files, 0 `unsafe` in `src/`).
 
 You own the socket and every buffer. The engine reads the server's messages where they lie in
 your receive buffer and gives offsets and lengths, copies nothing, and says which of your
@@ -93,9 +93,12 @@ fun main(io: Io): U8 {
 Build and run it from `demo/`. Success exits silently with status `0`.
 
 ```sh
-clever build --no-lock -o build
+CLEVER_ENGINE=lean clever build --no-lock -o build
 build/demo
 ```
+
+With a dependency outside the working directory (here `..`), CleverLang 0.5.0 needs
+`CLEVER_ENGINE=lean`: its native engine does not find one. The tests ran with that engine.
 
 The rest is in the comments of [src/api.clvr](src/api.clvr) and in
 [docs/DESIGN.md](docs/DESIGN.md) ("Events" says what every message puts in `ev`). What to keep

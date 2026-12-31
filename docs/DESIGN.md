@@ -336,7 +336,7 @@ The accessors read the binary format and check the length against the type, as p
 tokio-postgres do: reading an int8 column as int4 is `E_WIDTH`, never half a number. NULL is
 `E_NULL`, apart from every value. int2, int4 and int8 give an I64. They do not look at the
 column's type OID; that belongs to the layer that keeps statements. Floats cross the C ABI as
-their IEEE 754 bits (`pgwire_float4_bits` and the three like it), because `clever header` 0.4.3
+their IEEE 754 bits (`pgwire_float4_bits` and the three like it), because `clever header` 0.5.0
 has no C type for them; for CleverLang callers `pgwire_float4` and the like convert. A column in text format is
 the span itself.
 

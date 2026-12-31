@@ -6,7 +6,8 @@
 #
 #  1. obligations: `clever check`; `clever fmt --check` of every source; `clever prove` of
 #     every module (each law proven, or listed in tests/tested_laws.txt and passing
-#     `clever test`); `clever laws --vacuity` of src/laws.clvr, its log decided by
+#     `clever test`; tests/prover.sh: a prover that dies or reports too little is a
+#     failure); `clever laws --vacuity` of src/laws.clvr, its log decided by
 #     tools/vacuity.sh; every export `@noabort(strict)`, exactly the lines of
 #     tests/noabort.expect; `clever c --require-noabort`; no `unsafe` in src/
 #  2. the CleverLang tests, each a program with its own clever.toml: tests/vectors/ (every
@@ -37,6 +38,7 @@ step() { echo "== $*"; }
 step "obligations"
 $C check src/api.clvr > /dev/null
 $C fmt --check src/*.clvr tests/*/*.clvr bench/*/*.clvr || fail "clever fmt --check: run clever fmt on the files above"
+tests/prover.sh src/laws.clvr "$OUT/prover" || fail "tests/prover.sh: tools/prove.sh takes a broken report for a proof"
 : > "$OUT/held.txt"     # laws of src/laws.clvr proven or tested in this run (witnesses)
 for f in src/*.clvr; do
   tools/heavy.sh tools/prove.sh "$f" "$OUT/$(basename "$f" .clvr).proofs.json" > "$OUT/prove.log" 2>&1 \

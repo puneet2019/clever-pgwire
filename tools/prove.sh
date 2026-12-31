@@ -34,6 +34,19 @@ while kill -0 "$pid" 2>/dev/null; do
 done
 wait "$pid"
 code=$?
-cat "$log"; rm -f "$log"
+cat "$log"
+# A report that says too little is a failure too: the number of laws must be there and be the number
+# of laws it names, and every law written in the file must be one of them (tests/prover.sh).
+if [[ $code == 0 ]]; then
+  said=$(sed -nE 's/^([0-9]+) laws;.*/\1/p' "$log")
+  named=$(sed -nE 's/^(un)?proven( \([^)]*\))? +([^ ]+).*/\3/p' "$log" | sort)
+  gone=$(sed -nE 's/^ *((private|internal|public) +)*law +([A-Za-z0-9_]+).*/\3/p' "$src" | sort \
+    | comm -23 - <(printf '%s\n' "$named"))
+  if [[ -z $said || $said != "$(printf '%s' "$named" | grep -c '')" || -n $gone ]]; then
+    echo "prove: killed or incomplete: ${said:-no} laws reported; not named: ${gone//$'\n'/ }"
+    code=9
+  fi
+fi
+rm -f "$log"
 echo "prove: peak $(( peak / 1024 )) MB"
 exit $code

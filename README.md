@@ -97,8 +97,9 @@ CLEVER_ENGINE=lean clever build --no-lock -o build
 build/demo
 ```
 
-With a dependency outside the working directory (here `..`), CleverLang 0.5.0 needs
-`CLEVER_ENGINE=lean`: its native engine does not find one. The tests ran with that engine.
+**Always build with `CLEVER_ENGINE=lean`.** Without it CleverLang 0.5.0 and 0.5.1 take their other
+engine, `native`, and say nothing. This package is tested with `lean` and does not support `native`:
+do not rely on the results of such a build.
 
 The rest is in the comments of [src/api.clvr](src/api.clvr) and in
 [docs/DESIGN.md](docs/DESIGN.md) ("Events" says what every message puts in `ev`). What to keep

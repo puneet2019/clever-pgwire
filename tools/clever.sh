@@ -11,7 +11,7 @@ elif command -v clever >/dev/null 2>&1; then bin=$(command -v clever)
 elif [[ -x $here/../cleverlang/.lake/build/bin/clever ]]; then bin=$here/../cleverlang/.lake/build/bin/clever
 else echo "tools/clever.sh: no clever binary (set CLEVER_BIN)" >&2; exit 2
 fi
-# CleverLang 0.5.0 has two compilers behind one command. Everything here is tested with the one
-# that builds through LLVM; the native one does not find a dependency outside the working directory.
+# CleverLang since 0.5.0 has two compilers behind one command. Everything here is tested with the one
+# that builds through LLVM; the native one is not supported (README.md).
 export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 exec "$bin" "$@"
